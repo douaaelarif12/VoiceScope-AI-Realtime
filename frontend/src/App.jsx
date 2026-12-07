@@ -1,4 +1,4 @@
-import { useEffect, useState, lazy, Suspense } from "react";
+import { useEffect, useRef, useState, lazy, Suspense } from "react";
 import {
   Activity,
   LayoutDashboard,
@@ -73,6 +73,7 @@ export default function App() {
     [notice, setNotice] = useState(null),
     [history, setHistory] = useState([]),
     [selected, setSelected] = useState(0);
+  const activeRuns = useRef(0);
   const [liveTranscript, setLiveTranscript] = useState([]),
     [liveLanguage, setLiveLanguage] = useState(null),
     [liveSpeaker, setLiveSpeaker] = useState("En attente"),
@@ -120,6 +121,7 @@ export default function App() {
     localStorage.setItem("voicescope-schedule", JSON.stringify(schedule));
   }, [schedule]);
   const run = async (action) => {
+    activeRuns.current += 1;
     setBusy(true);
     setNotice(null);
     try {
@@ -127,7 +129,8 @@ export default function App() {
     } catch (e) {
       setNotice({ error: true, text: e.message });
     } finally {
-      setBusy(false);
+      activeRuns.current = Math.max(0, activeRuns.current - 1);
+      setBusy(activeRuns.current > 0);
     }
   };
   const analyse = () =>
@@ -151,12 +154,36 @@ export default function App() {
         text: "Analyse terminée. Les capacités indisponibles sont signalées ci-dessous.",
       });
     });
+  const loadDemoSample = () =>
+    run(async () => {
+      const response = await fetch("/voicescope-demo.wav");
+      if (!response.ok) {
+        throw new Error("Impossible de charger l’échantillon de démonstration.");
+      }
+      const sample = await response.blob();
+      if (!sample.size) {
+        throw new Error("L’échantillon de démonstration est vide.");
+      }
+      setAudio(new File([sample], "voicescope-demo.wav", { type: "audio/wav" }));
+      setResult(null);
+      setSelected(0);
+      setLiveTranscript([]);
+      setLiveLanguage(null);
+      setLiveSpeaker("En attente");
+      setPage("Audio Analysis");
+      setNotice({
+        text: "Échantillon synthétique chargé. Il vérifie le flux, pas la qualité d’identification réelle.",
+      });
+    });
   const transcribeLive = async (blob, { offset }) => {
     setLiveBusy(true);
     try {
       const data = await api.transcrireDirect(blob, options, offset);
       setLiveLanguage(data.langue || options.langue);
       setLiveSpeaker(data.speaker?.locuteur || "Inconnue");
+      if (data.warnings?.length) {
+        setNotice({ error: true, text: data.warnings.join(" ") });
+      }
       if (data.segments.length) {
         setLiveTranscript((current) => [...current, ...data.segments]);
       }
@@ -178,6 +205,9 @@ export default function App() {
   };
   const a = result?.acoustics,
     frame = result?.niveaux[selected];
+  const unavailableModels = Object.entries(status?.models || {}).filter(
+    ([, model]) => !model.ok || model.degraded,
+  );
   const traffic = frame
     ? frame.dbfs >= result.options.high_dbfs
       ? "red"
@@ -188,6 +218,9 @@ export default function App() {
   const dominantSpeaker = result?.statistics
     .filter((s) => s.nom !== "Inconnu")
     .sort((x, y) => y.secondes - x.secondes)[0]?.nom;
+  const speakingRanking = [...(result?.statistics || [])].sort(
+    (a, b) => b.secondes - a.secondes,
+  );
   const noiseLeader = result?.locuteur_bruit_principal;
   const speakerSummary =
     noiseLeader ||
@@ -333,8 +366,8 @@ export default function App() {
           <ShieldCheck size={22} />
           <strong>Votre espace local</strong>
           <p>
-            Les enregistrements sont traités sur cet ordinateur. Les profils
-            restent sur disque.
+            Les enregistrements sont traités ici. Profils et dix dernières
+            analyses restent sur disque.
           </p>
         </div>
         <div className="connection">
@@ -372,6 +405,25 @@ export default function App() {
             >
               ×
             </button>
+          </div>
+        )}
+        {status && !status.ready && (
+          <div className="notice error" role="alert">
+            <div>
+              <strong>Démo non prête : un ou plusieurs modèles sont indisponibles.</strong>
+              {unavailableModels.length > 0 ? (
+                <ul>
+                  {unavailableModels.map(([name, model]) => (
+                    <li key={name}>
+                      {name}: {model.error || model.detail || "indisponible"}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <div>Le contrôle des modèles n'a pas confirmé leur disponibilité.</div>
+              )}
+            </div>
+            <button className="link" onClick={refresh}>Réessayer</button>
           </div>
         )}
         {busy && (
@@ -440,7 +492,6 @@ export default function App() {
                 <h2>Donnez un nom à chaque voix</h2>
                 <p>Trois personnes, plusieurs échantillons par profil.</p>
               </div>
-              <span className="pill">{people.length} / 3 profils</span>
             </div>
             <div className="profile-grid">
               {people.map((p, i) => (
@@ -534,6 +585,18 @@ export default function App() {
                 Enregistrez une séance ou importez un fichier audio. Maximum : 5
                 minutes / 32 Mio.
               </p>
+              <div className="row">
+                <button
+                  className="btn"
+                  disabled={busy}
+                  onClick={loadDemoSample}
+                >
+                  Charger l’échantillon de démonstration
+                </button>
+                <span className="hint">
+                  Extrait synthétique de secours, non représentatif des voix de la classe.
+                </span>
+              </div>
               <label className="field">
                 Séance associée <span className="hint">(optionnel)</span>
                 <select value={selectedSchedule} onChange={(e) => setSelectedSchedule(e.target.value)}>
@@ -809,35 +872,48 @@ export default function App() {
                     <p className="hint">
                       Estimation basée sur l’énergie des segments attribués à chaque profil vocal.
                     </p>
-                    <h2>Temps de parole estimé par personne</h2>
+                    <h2>Classement : qui a parlé le plus ?</h2>
                     <Participation data={result.statistics} />
                     <div className="table-wrap">
                       <table>
                         <thead>
                           <tr>
+                            <th>Rang</th>
                             <th>Personne</th>
-                            <th>Durée</th>
+                            <th>Temps de parole</th>
                             <th>Participation</th>
                             <th>Prises</th>
                             <th>Énergie vocale</th>
                           </tr>
                         </thead>
                         <tbody>
-                          {result.statistics.map((s) => (
+                          {speakingRanking.map((s, index) => (
                             <tr key={s.nom}>
-                              <td>{s.nom}</td>
+                              <td>{index + 1}</td>
+                              <td>
+                                {s.nom}
+                                {index === 0 && (
+                                  <span className="pill">Plus de parole</span>
+                                )}
+                              </td>
                               <td>{number(s.secondes, " s")}</td>
                               <td>{number(s.participation, " %")}</td>
                               <td>{s.prises}</td>
                               <td>{number(s.part_bruit, " %")}</td>
                             </tr>
                           ))}
+                          {!speakingRanking.length && (
+                            <tr>
+                              <td colSpan="6">Aucune parole détectée.</td>
+                            </tr>
+                          )}
                         </tbody>
                       </table>
                     </div>
                     <p className="hint">
-                      Le dénominateur inclut les voix inconnues et
-                      indéterminées. Silences exclus.
+                      Classement décroissant selon le temps de parole estimé.
+                      Les voix inconnues et indéterminées restent incluses ;
+                      silences exclus.
                     </p>
                   </section>
                   <section className="card">
@@ -985,17 +1061,20 @@ export default function App() {
           <>
             {settings}
             <section className="card">
-              <h2>Disponibilité des dépendances</h2>
+              <h2>Disponibilité réelle des modèles</h2>
               <p>
-                Reconnaissance : {status?.pret ? "installée" : "absente"} ·
-                Transcription :{" "}
-                {status?.stt_disponible ? "installée" : "absente"} · YAMNet :{" "}
-                {status?.classification_disponible ? "installé" : "absent"}
+                {status?.ready
+                  ? "Tous les modèles ont réussi un test d'inférence."
+                  : "Un ou plusieurs modèles ont échoué ou utilisent un mode de secours."}
               </p>
-              <p className="hint">
-                La présence d'une dépendance ne garantit pas le chargement de
-                ses poids. Les erreurs sont indiquées après traitement.
-              </p>
+              {Object.entries(status?.models || {}).map(([name, model]) => (
+                <p key={name}>
+                  {name}: {model.ok && !model.degraded ? "OK" : "ERREUR"}
+                  {model.seconds != null ? ` · ${model.seconds}s` : ""}
+                  {model.error ? ` · ${model.error}` : ""}
+                  {model.detail ? ` · ${model.detail}` : ""}
+                </p>
+              ))}
             </section>
           </>
         )}

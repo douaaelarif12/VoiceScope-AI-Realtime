@@ -1,17 +1,17 @@
-# Vérifications effectuées — 17 octobre 2026
+# Vérifications effectuées — 6 décembre 2026
 
 ## Résultat vérifiable
 
-- **37 tests Python réussis**, dernière exécution : 8,85 s, Python 3.12 sous Windows. Commande : `python -m pytest -q -p no:cacheprovider --tb=short`.
-- **Compilation Vite réussie**, sans avertissement de taille après séparation des graphiques : bundle principal 172,71 ko et graphiques différés 376,56 ko (tailles avant gzip).
-- **Audit npm : 0 vulnérabilité signalée** lors de la dernière installation des dépendances.
-- Interface réellement ouverte dans le navigateur, import d'un fichier WAV public, conversion navigateur, appel API, mesures, timeline, statistiques et historique vérifiés. Console navigateur : aucune erreur ni alerte React relevée lors de ce parcours.
-- Affichage inspecté sur desktop et à 390 × 844 pour la page Settings. La capture `output/interface-finale.jpg` montre l'application prête à recevoir les profils. `output/dashboard.jpg` montre l'analyse acoustique réelle du fichier public de parole/sifflement.
-- PDF rendus avec Poppler puis inspectés visuellement : graphiques, tableaux, pagination, français et court texte arabe de test. Rapport réel de validation disponible sous `output/pdf/validation-public-audio.pdf`.
+- **48 tests Python réussis**, dernière exécution : 5,45 s, Python 3.12.10 sous Windows. Commande : `.\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider --tb=short`.
+- **Compilation Vite réussie** : bundle principal 185,82 ko et graphiques différés 376,91 ko (tailles avant gzip).
+- **Audit npm : 0 vulnérabilité signalée** lors de l'installation verrouillée et de l'audit des dépendances de production.
+- Lors du parcours navigateur du 17 octobre 2026 : interface réellement ouverte, import d'un fichier WAV public, conversion navigateur, appel API, mesures, timeline, statistiques et historique vérifiés. Console navigateur : aucune erreur ni alerte React relevée lors de ce parcours.
+- Affichage inspecté sur desktop et à 390 × 844 pour la page Settings lors de la validation du 17 octobre 2026. La capture `output/interface-finale.jpg` montre l'application prête à recevoir les profils. `output/dashboard.jpg` montre l'analyse acoustique réelle du fichier public de parole/sifflement.
+- PDF rendus avec Poppler puis inspectés visuellement lors de la validation du 17 octobre 2026 : graphiques, tableaux, pagination, français et court texte arabe de test. Rapport réel de validation disponible sous `output/pdf/validation-public-audio.pdf`.
 
 ## Tests automatisés
 
-Les tests portent sur décodage WAV, stéréo/rééchantillonnage, fichiers vides/incompatibles/non finis/hors durée, sinus 1 kHz, FFT/STFT, centroïde, RMS/dBFS, silence, alertes consécutives, rejet d'inconnus et de profils ambigus, voix différentes simulées, fenêtres vocales suffisamment longues, imports atomiques, limite de trois profils, validation API, historique borné, erreurs de dépendances simulées, schémas OpenAPI, quatre exports, protection CSV, catégories YAMNet simulées et timestamps, calcul des métriques, migration des profils historiques, chiffrement DPAPI, limite des requêtes sans Content-Length et rejet d'un enrôlement non vocal.
+Les tests portent sur décodage WAV, stéréo/rééchantillonnage, fichiers vides/incompatibles/non finis/hors durée, sinus 1 kHz, FFT/STFT, centroïde, RMS/dBFS, silence, alertes consécutives, rejet d'inconnus et de profils ambigus, voix différentes simulées, fenêtres vocales suffisamment longues, imports atomiques, limite de trois profils, validation API, historique borné et restauré après rechargement, suppression persistante, erreurs de dépendances simulées, schémas OpenAPI, quatre exports, protection CSV, catégories YAMNet simulées et timestamps, calcul des métriques, migration des profils historiques, chiffrement DPAPI, limite des requêtes sans Content-Length et rejet d'un enrôlement non vocal.
 
 Les tests utilisant des modèles simulés contrôlent la logique. Ils ne mesurent aucune précision IA.
 
