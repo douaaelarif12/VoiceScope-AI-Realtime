@@ -1,6 +1,9 @@
 """Prefer Silero ONNX VAD and fall back to WebRTC VAD on restricted Windows."""
+import logging
 import numpy as np
 from .acoustics import SR, dbfs
+
+log = logging.getLogger("voicescope.vad")
 
 
 def _webrtc_regions(wav):
@@ -37,14 +40,21 @@ def _webrtc_regions(wav):
     return regions, "webrtc"
 
 
+def _silero_regions(wav):
+    from faster_whisper.vad import get_speech_timestamps, VadOptions
+    parts = get_speech_timestamps(
+        np.asarray(wav, dtype=np.float32),
+        VadOptions(min_speech_duration_ms=250, min_silence_duration_ms=300, speech_pad_ms=50),
+        sampling_rate=SR,
+    )
+    return [(part["start"]/SR, part["end"]/SR) for part in parts], "silero"
+
+
 def speech_regions(wav):
     if dbfs(wav) <= -75:
         return [], "silence"
     try:
-        from faster_whisper.vad import get_speech_timestamps, VadOptions
-        parts = get_speech_timestamps(np.asarray(wav,dtype=np.float32),
-                                     VadOptions(min_speech_duration_ms=250, min_silence_duration_ms=300, speech_pad_ms=50),
-                                     sampling_rate=SR)
-        return [(p["start"]/SR,p["end"]/SR) for p in parts], "silero"
-    except (ImportError, OSError):
+        return _silero_regions(wav)
+    except Exception as exc:
+        log.warning("Silero VAD unavailable; using WebRTC VAD fallback: %s", exc)
         return _webrtc_regions(wav)

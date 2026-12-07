@@ -1,12 +1,11 @@
-"""One local Whisper model in memory, serialized CPU inference."""
+"""Local Whisper models in memory, with serialized CPU inference."""
 import logging
 import threading
 import numpy as np
 
 _lock = threading.RLock()
-_model = None
-_size = None
-_backend = None
+_models = {}
+_backends = {}
 log = logging.getLogger("voicescope.transcription")
 
 
@@ -17,21 +16,26 @@ def language_options(language):
     return (None if language == "auto" else language), None
 
 
-def transcribe(wav, size="base", language="fr", regions=None, live=False):
-    global _model, _size, _backend
+def load_model(size="base"):
     with _lock:
-        if _model is None or _size != size:
-            _model = None
+        if size not in _models:
             try:
                 from faster_whisper import WhisperModel
-                _model = WhisperModel(size, device="cpu", compute_type="int8")
-                _backend = "faster-whisper"
+                model = WhisperModel(size, device="cpu", compute_type="int8")
+                backend = "faster-whisper"
             except (ImportError, OSError) as exc:
                 log.warning("faster-whisper unavailable, using OpenAI Whisper: %s", exc)
                 import whisper
-                _model = whisper.load_model(size, device="cpu")
-                _backend = "openai-whisper"
-            _size = size
+                model = whisper.load_model(size, device="cpu")
+                backend = "openai-whisper"
+            _models[size] = model
+            _backends[size] = backend
+        return _models[size], _backends[size]
+
+
+def transcribe(wav, size="base", language="fr", regions=None, live=False):
+    with _lock:
+        model, backend = load_model(size)
         requested, initial_prompt = language_options(language)
         # Transcribing each VAD region separately prevents Whisper from carrying
         # silence/noise or a previous speaker into the next phrase. The offsets
@@ -44,8 +48,8 @@ def transcribe(wav, size="base", language="fr", regions=None, live=False):
                 # faster-whisper accepts all VAD intervals in one call and
                 # keeps timestamps on the original recording timeline.
                 clip_timestamps = [value for pair in valid for value in pair]
-        if _backend == "faster-whisper":
-            raw, info = _model.transcribe(
+        if backend == "faster-whisper":
+            raw, info = model.transcribe(
                 wav,
                 language=requested,
                 initial_prompt=initial_prompt,
@@ -67,7 +71,7 @@ def transcribe(wav, size="base", language="fr", regions=None, live=False):
             clips = "0"
             if clip_timestamps:
                 clips = ",".join(str(value) for value in clip_timestamps)
-            result = _model.transcribe(
+            result = model.transcribe(
                 np.asarray(wav, dtype=np.float32),
                 language=requested,
                 initial_prompt=initial_prompt,
@@ -85,4 +89,10 @@ def transcribe(wav, size="base", language="fr", regions=None, live=False):
 
 
 def backend_name():
-    return _backend or "chargement à la demande"
+    with _lock:
+        return dict(_backends)
+
+
+def loaded_sizes():
+    with _lock:
+        return tuple(_models)

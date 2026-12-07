@@ -11,6 +11,7 @@ from test_audio import wav_bytes
 @pytest.fixture
 def client(tmp_path,monkeypatch):
     monkeypatch.setattr(server,"store",ProfileStore(tmp_path/"voices.json"))
+    monkeypatch.setattr(server,"warm_models",lambda:None)
     server.results.clear()
     with TestClient(server.app) as c: yield c
 
@@ -24,6 +25,7 @@ def test_silence_api_and_exports(client):
     assert data['segments']==[] and data['statistics']==[]
     assert data['acoustics']['dbfs']==-120
     assert data['vad']=='silence'
+    assert data['options']['seuil']==.68
     for kind,mime in [('json','application/json'),('csv','text/csv'),('txt','text/plain'),('pdf','application/pdf')]:
         export=client.get(f'/api/sessions/{data["id"]}/export/{kind}')
         assert export.status_code==200,export.text[:500]
@@ -101,6 +103,59 @@ def test_security_and_schema(client):
     schema=client.get('/openapi.json').json()
     assert 'AnalysisResult' in schema['components']['schemas']
 
+def test_etat_runs_each_model_probe(client,monkeypatch):
+    observed=[]
+    monkeypatch.setattr(server,"speech_regions",lambda wav:(observed.append("vad") or [],"silero"))
+    monkeypatch.setattr(server,"_speaker_probe",lambda wav:(observed.append("speaker") or np.ones(256)))
+    def fake_transcribe(wav,size,language,**options):
+        observed.append(f"whisper_{size}")
+        return [],language
+    monkeypatch.setattr(server.transcription,"transcribe",fake_transcribe)
+    monkeypatch.setattr(
+        server.sound_classifier,"classify",
+        lambda wav:(observed.append("yamnet") or []),
+    )
+
+    response=client.get('/api/etat')
+
+    assert response.status_code==200
+    assert set(observed)=={
+        "vad","speaker","whisper_tiny","whisper_base","whisper_small","yamnet",
+    }
+    data=response.json()
+    assert data["ready"] is True
+    assert all(model["ok"] for model in data["models"].values())
+
+def test_etat_reports_model_inference_failure(client,monkeypatch):
+    monkeypatch.setattr(server,"speech_regions",lambda wav:([], "silero"))
+    monkeypatch.setattr(server,"_speaker_probe",lambda wav:np.ones(256))
+    def fake_transcribe(wav,size,language,**options):
+        if size=="small":
+            raise OSError("weights unavailable")
+        return [],language
+    monkeypatch.setattr(server.transcription,"transcribe",fake_transcribe)
+    monkeypatch.setattr(server.sound_classifier,"classify",lambda wav:[])
+
+    response=client.get('/api/etat')
+
+    assert response.status_code==200
+    data=response.json()
+    assert data["ready"] is False
+    assert data["stt_disponible"] is False
+    assert data["models"]["whisper_small"]["ok"] is False
+    assert data["models"]["whisper_small"]["error"]=="OSError: weights unavailable"
+
+def test_vad_falls_back_after_unexpected_model_error(monkeypatch):
+    from services import vad
+
+    def broken_silero(*args,**kwargs):
+        raise RuntimeError("native runtime failure")
+    monkeypatch.setattr(vad,"_silero_regions",broken_silero,raising=False)
+    monkeypatch.setattr(vad,"_webrtc_regions",lambda wav:([(0.,1.)],"webrtc"))
+    monkeypatch.setattr(vad,"dbfs",lambda wav:-20)
+    result=vad.speech_regions(np.ones(16000,dtype=np.float32))
+    assert result==([(0.,1.)],"webrtc")
+
 def test_host_and_origin_allowlists_can_be_configured(monkeypatch):
     monkeypatch.setenv('VOICESCOPE_ALLOWED_HOSTS','demo.example,127.0.0.1')
     monkeypatch.setenv('VOICESCOPE_ALLOWED_ORIGINS','https://demo.example')
@@ -168,6 +223,23 @@ def test_history_bounded(client):
     ids=[analyze(client).json()['id'] for _ in range(11)]
     assert len(client.get('/api/sessions').json())==10
     assert client.get('/api/sessions/'+ids[0]).status_code==404
+    server.results.clear()
+    server.load_results()
+    assert len(client.get('/api/sessions').json())==10
+    assert client.get('/api/sessions/'+ids[0]).status_code==404
+
+def test_history_persists_after_reload_and_delete(client):
+    session=analyze(client).json()
+    session_id=session['id']
+
+    server.results.clear()
+    server.load_results()
+    assert client.get('/api/sessions/'+session_id).json()==session
+
+    assert client.delete('/api/sessions/'+session_id).status_code==200
+    server.results.clear()
+    server.load_results()
+    assert client.get('/api/sessions/'+session_id).status_code==404
 
 def test_enrollment_rejects_non_speech(client,monkeypatch):
     monkeypatch.setattr(server,'speech_regions',lambda wav:([],'silero'))

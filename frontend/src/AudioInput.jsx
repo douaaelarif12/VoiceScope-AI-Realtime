@@ -19,6 +19,7 @@ export default function AudioInput({
   const [niveauDbfs, setNiveauDbfs] = useState(-120);
   const [frequenceHz, setFrequenceHz] = useState(null);
   const [paroleDetectee, setParoleDetectee] = useState(false);
+  const [mesureDisponible, setMesureDisponible] = useState(false);
   const [erreur, setErreur] = useState("");
   const [occupe, setOccupe] = useState(false);
   const r = useRef({});
@@ -56,6 +57,7 @@ export default function AudioInput({
     setNiveauDbfs(-120);
     setFrequenceHz(null);
     setParoleDetectee(false);
+    setMesureDisponible(false);
   }
 
   function dessinerOnde(samples, active) {
@@ -228,6 +230,7 @@ export default function AudioInput({
 
         setNiveau(Math.min(rms * 8, 1));
         setNiveauDbfs(Math.max(-120, dbfs));
+        setMesureDisponible(true);
         r.current.raf = requestAnimationFrame(tick);
       };
       reinitialiserDetection();
@@ -263,7 +266,6 @@ export default function AudioInput({
 
   function arreter() {
     setEnCours(false);
-    reinitialiserDetection();
     envoyerSegmentDirect(true);
     const { ac, chunks = [] } = r.current;
     if (!ac) return;
@@ -337,30 +339,36 @@ export default function AudioInput({
           onChange={choisir}
         />
       </div>
-      {enCours && (
+      {(enCours || mesureDisponible) && (
         <div className="live-voice">
-          <div className={`live-waveform ${paroleDetectee ? "speaking" : "listening"}`}>
+          <div className={`live-waveform ${enCours && paroleDetectee ? "speaking" : "listening"}`}>
             <canvas
               ref={onde}
               role="img"
-              aria-label="Onde audio du microphone en temps réel"
+              aria-label={enCours ? "Onde audio du microphone en temps réel" : "Dernière onde capturée au microphone"}
             />
             <span>
-              {paroleDetectee ? "Onde vocale en direct" : "En attente de voix…"}
+              {enCours
+                ? paroleDetectee ? "Onde vocale en direct" : "En attente de voix…"
+                : "Dernière onde capturée"}
             </span>
           </div>
           <div
-            className={`live-voice-status ${paroleDetectee ? "speaking" : "listening"}`}
+            className={`live-voice-status ${enCours && paroleDetectee ? "speaking" : "listening"}`}
             role="status"
             aria-live="polite"
           >
             <span className="live-voice-dot" aria-hidden="true" />
             <span className="live-voice-copy">
-              <strong>{paroleDetectee ? "Voix détectée" : "En écoute…"}</strong>
+              <strong>
+                {enCours ? paroleDetectee ? "Voix détectée" : "En écoute…" : "Mesure conservée"}
+              </strong>
               <small>
-                {paroleDetectee
-                  ? "Activité vocale probable en temps réel"
-                  : "Parlez près du microphone"}
+                {enCours
+                  ? paroleDetectee
+                    ? "Activité vocale probable en temps réel"
+                    : "Parlez près du microphone"
+                  : "Dernière mesure du microphone"}
               </small>
             </span>
             <span className="live-voice-metrics">

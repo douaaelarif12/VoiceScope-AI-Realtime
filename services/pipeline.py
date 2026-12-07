@@ -16,6 +16,8 @@ def analyse(wav, store, options):
     except Exception:
         regions, vad_method = [], "indisponible"
         warnings.append("VAD indisponible : aucun temps de parole estimé sans détection vocale.")
+    if vad_method == "webrtc":
+        warnings.append("Silero VAD indisponible : WebRTC VAD de secours utilisé.")
     if options.stt and acoustic["dbfs"] > -75:
         try:
             transcript, detected = transcription.transcribe(

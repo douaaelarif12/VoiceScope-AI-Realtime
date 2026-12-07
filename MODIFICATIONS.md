@@ -6,7 +6,7 @@ Le projet a été extrait de l'archive fournie dans `VoiceScope-main`. L'archive
 
 | Fichier | Modification |
 |---|---|
-| `server.py` | Services séparés, validation, réponses typées d'analyse, profils, historique mémoire, exports, limites d'upload et protection locale |
+| `server.py` | Services séparés, validation, réponses typées d'analyse, profils, historique persistant, exports, limites d'upload et protection locale |
 | `requirements.txt` | Dépendances du socle acoustique/API/PDF |
 | `lancer.bat` | Environnement virtuel prioritaire et écoute loopback explicite |
 | `.gitignore` | Exclusion des profils, environnements, caches, dépendances et sorties de tests |

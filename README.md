@@ -9,9 +9,9 @@ Utiliser **Python 3.12 64 bits** (3.11 possible, non vérifié ici) et Node.js *
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
-.\.venv\Scripts\python.exe -m pip install -r requirements-ai.txt
-.\.venv\Scripts\python.exe -m pip install resemblyzer==0.1.4 --no-deps
-.\.venv\Scripts\python.exe -m pip install -r requirements-yamnet.txt
+.\.venv\Scripts\python.exe -m pip install -c constraints-tested.txt -r requirements-ai.txt
+.\.venv\Scripts\python.exe -m pip install -c constraints-tested.txt resemblyzer==0.1.4 --no-deps
+.\.venv\Scripts\python.exe -m pip install -c constraints-tested.txt -r requirements-yamnet.txt
 cd frontend
 npm ci
 npm run build
@@ -23,7 +23,7 @@ Ouvrir http://localhost:8000. `lancer.bat` utilise l’environnement virtuel du 
 
 **Pourquoi deux étapes pour Resemblyzer ?** Sa dépendance historique `webrtcvad` tente de compiler du C++ sous Windows. `requirements-ai.txt` installe explicitement ses dépendances et la distribution compatible `webrtcvad-wheels`, puis `--no-deps` évite de réinstaller l’ancienne distribution. Ne pas exécuter simplement `pip install resemblyzer` sur une machine sans compilateur.
 
-Pour un fonctionnement acoustique sans modèles IA : `pip install -r requirements.txt`. Désactiver transcription et classification dans Settings ; l’absence de VAD ou de modèle vocal sera indiquée sans inventer de résultat. La présence d’un module dans Settings signifie « installé », pas « poids chargés ».
+Pour un fonctionnement acoustique sans modèles IA : `pip install -c constraints-tested.txt -r requirements.txt`. Désactiver transcription et classification dans Settings ; l’absence de VAD ou de modèle vocal sera indiquée sans inventer de résultat. La présence d’un module dans Settings signifie « installé », pas « poids chargés ».
 
 Les poids Whisper et YAMNet sont téléchargés à la première utilisation. Préparer une analyse en ligne avant la soutenance ; le cache permet ensuite le fonctionnement hors ligne. Resemblyzer inclut ses poids. Les téléchargements nécessitent du réseau et plusieurs Go libres pour les dépendances. CPU natif Windows, aucun GPU requis.
 
@@ -52,14 +52,14 @@ Vite écoute sur http://localhost:5173 et transmet `/api` à FastAPI. Pour utili
 1. **Voice Profiles** : enregistrer les trois personnes, idéalement 3 échantillons distincts de 10–15 secondes par personne. Le minimum est 3 secondes de parole détectée par Silero par ajout (faster-whisper requis pour le VAD). Limite de 30 échantillons par profil. Même nom = nouvel échantillon ; noms comparés sans tenir compte de la casse.
 2. **Settings** : langue `fr`, `en`, `ar`, `darija`, `es` ou `auto`, Whisper `tiny`, `base` ou `small`, similarité/marge, score YAMNet et seuils numériques. Le mode `darija` utilise la reconnaissance arabe de Whisper avec un contexte marocain ; il conserve autant que possible les mots dialectaux, sans garantir une transcription parfaite. Ces paramètres persistants dans le navigateur ne changent pas rétroactivement les analyses.
 3. **Audio Analysis** : importer ou enregistrer (maximum 5 minutes et 32 Mio). Le navigateur convertit les formats qu’il sait décoder en WAV mono 16 kHz. L’API décode les formats pris en charge par libsndfile et refuse les fichiers invalides.
-4. Pendant l’enregistrement, une onde audio Canvas animée à partir du signal réel apparaît lorsque la personne parle. L’indicateur « Voix détectée » estime localement l’activité vocale, le niveau dBFS et la fréquence dominante entre 70 Hz et 4 kHz. La page Audio Analysis envoie environ toutes les cinq secondes un bloc au backend pour une transcription locale quasi temps réel avec Whisper `tiny` et une comparaison stricte aux profils vocaux enregistrés. Le nom est affiché si le seuil est atteint ; sinon le locuteur est indiqué « Inconnue ». Cette transcription apparaît dans la même page. Elle ne remplace pas l’analyse finale : le modèle choisi dans Settings, le VAD complet, YAMNet et les statistiques sont utilisés après l’enregistrement.
+4. Pendant l’enregistrement, une onde audio Canvas animée à partir du signal réel apparaît lorsque la personne parle. L’indicateur « Voix détectée » estime localement l’activité vocale, le niveau dBFS et la fréquence dominante entre 70 Hz et 4 kHz ; la dernière onde et ses mesures restent visibles après l’arrêt. La page Audio Analysis envoie environ toutes les cinq secondes un bloc au backend pour une transcription locale quasi temps réel avec Whisper `tiny` et une comparaison stricte aux profils vocaux enregistrés. Le nom est affiché si le seuil est atteint ; sinon le locuteur est indiqué « Inconnue ». Cette transcription apparaît dans la même page. Elle ne remplace pas l’analyse finale : le modèle choisi dans Settings, le VAD complet, YAMNet et les statistiques sont utilisés après l’enregistrement.
 5. **Overview** : mesures, graphiques, sélection temporelle et feu tricolore. Un dépassement durable est compté lorsque plusieurs fenêtres de 250 ms dépassent consécutivement le seuil rouge pendant la durée configurée.
 6. **Transcription / Analytics** : phrases horodatées, attribution, similarités, temps de parole, prises, événements sonores et historique.
-7. **Reports** : télécharger TXT, CSV, JSON ou PDF. Exporter avant d’arrêter le serveur : l’historique conserve uniquement les dix dernières analyses en mémoire. Les profils restent sur disque.
+7. **Reports** : télécharger TXT, CSV, JSON ou PDF. L’historique conserve les dix dernières analyses sur disque et les restaure au redémarrage ; les suppressions sont également persistantes.
 
 ## Architecture et compatibilité
 
-- `server.py` : mêmes routes historiques pour profils/import/export/analyse, validation, gestion locale et historique borné.
+- `server.py` : mêmes routes historiques pour profils/import/export/analyse, validation, gestion locale et historique persistant borné.
 - `schemas.py` : modèles Pydantic, paramètres et réponse d’analyse détaillée ; documentation interactive `/docs` et OpenAPI `/openapi.json`.
 - `services/acoustics.py` : décodage borné, conversion mono, rééchantillonnage polyphase, FFT, centroïde, RMS, dBFS, Welch, STFT, waveform, alertes.
 - `services/speakers.py` : Resemblyzer, plusieurs empreintes par profil, score combinant les meilleurs échantillons et leur centroïde, contrôle des sous-fenêtres, persistance atomique.
@@ -85,7 +85,7 @@ Les champs `duree`, `langue`, `stt`, `avertissement`, `segments`, `niveaux` rest
 | POST `/api/voix/import` | Fusion validée, multipart `fichier` |
 | POST `/api/analyse` | Audio + options multipart, résultat structuré |
 | POST `/api/transcription-live` | Segment audio court, transcription locale quasi temps réel |
-| GET `/api/sessions` | Historique en mémoire |
+| GET `/api/sessions` | Dix dernières analyses enregistrées localement |
 | GET/DELETE `/api/sessions/{id}` | Lecture / suppression |
 | GET `/api/sessions/{id}/export/{format}` | `txt`, `csv`, `json`, `pdf` |
 
@@ -107,7 +107,7 @@ Les réponses 400/413 signalent un audio invalide/trop gros ; 422 des paramètre
 
 Application **locale mono-utilisateur**, à démarrer uniquement sur `127.0.0.1`, un seul worker. Aucun service cloud ne reçoit les enregistrements. Les modèles peuvent télécharger leurs poids officiels. Pas d’authentification pour un usage réseau : ne pas exposer le port à Internet ni utiliser `0.0.0.0` sans ajouter authentification, HTTPS et protection des uploads au niveau du proxy.
 
-Les fichiers audio ne sont pas archivés. FastAPI peut utiliser ses fichiers temporaires de téléversement, fermés à la fin de la requête. Les profils sont chiffrés au repos sous Windows avec **DPAPI, lié au compte Windows courant**, puis sauvegardés atomiquement. Le fichier `data/voices.json` conserve son nom historique mais contient une enveloppe chiffrée. Les anciens JSON restent lisibles et sont chiffrés à la prochaine sauvegarde. Un autre compte ne pourra pas les déchiffrer : utiliser l'export explicite pour les transférer. Sous POSIX, le stockage JSON reste non chiffré avec permissions privées. Conserver le dossier dans un emplacement privé, jamais partagé. Obtenir le consentement des participants et supprimer les profils après le projet. L'export JSON de profils est non chiffré et contient les empreintes, mais les rapports d'analyse n'en contiennent pas. JSON/CSV/PDF/TXT peuvent contenir les paroles : les conserver avec les mêmes précautions.
+Les fichiers audio ne sont pas archivés. FastAPI peut utiliser ses fichiers temporaires de téléversement, fermés à la fin de la requête. Les profils et les dix dernières analyses sont enregistrés atomiquement dans le dossier `data`. Sous Windows, ils sont chiffrés au repos avec **DPAPI, lié au compte Windows courant** ; un autre compte ne pourra pas les déchiffrer. Sous POSIX, le JSON reste non chiffré avec permissions privées. Conserver le dossier dans un emplacement privé, jamais partagé. Obtenir le consentement des participants et supprimer les profils et analyses après le projet. L'export JSON de profils est non chiffré et contient les empreintes. Les rapports d'analyse persistés et les exports peuvent contenir les paroles : les conserver avec les mêmes précautions.
 
 Noms d’hôtes et origines sont restreints à localhost par défaut ; `VOICESCOPE_ALLOWED_HOSTS` et `VOICESCOPE_ALLOWED_ORIGINS` permettent une liste exacte pour un tunnel temporaire. Ne configurez que le nom et l’origine du tunnel de confiance, car l’API ne gère pas l’authentification. Tailles, durées, valeurs finies, modèles et imports sont validés. CSV protège les champs texte contre les formules. Les modifications de profils sont verrouillées et sauvegardées atomiquement. Une seule analyse est exécutée à la fois ; les inférences vocales et Whisper sont verrouillées.
 
@@ -116,7 +116,7 @@ Noms d’hôtes et origines sont restreints à localhost par défaut ; `VOICESCO
 ## Tests et évaluation
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pip install -c constraints-tested.txt -r requirements-dev.txt
 .\.venv\Scripts\python.exe -m pytest -q
 cd frontend
 npm ci
