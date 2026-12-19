@@ -10,8 +10,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from services.acoustics import SR, read_wav
 from services import speakers, vad
 
-DEFAULT_THRESHOLD = 0.68
-MARGIN = 0.05
 SUPPORTED_AUDIO = {".wav", ".flac", ".ogg"}
 
 
@@ -33,8 +31,8 @@ def load_dataset(root):
     for folder in sorted(path for path in root.iterdir() if path.is_dir()):
         if folder.name.casefold() == "unknown":
             continue
-        if folder.name.casefold() == "inconnu":
-            raise ValueError("Rename the enrolled speaker folder 'Inconnu'; that label is reserved.")
+        if folder.name.casefold() in ("inconnu", speakers.UNKNOWN.casefold()):
+            raise ValueError(f"Rename the enrolled speaker folder '{folder.name}'; that label is reserved.")
         enrollment = audio_files(folder / "enroll")
         heldout = audio_files(folder / "heldout")
         if not enrollment or not heldout:
@@ -58,7 +56,7 @@ def load_dataset(root):
     unknown_files = audio_files(root / "unknown" / "heldout")
     for path in unknown_files:
         samples.append({
-            "truth":"Inconnu",
+            "truth":speakers.UNKNOWN,
             "name":str(path.relative_to(root)),
             "wav":read_audio(path),
         })
@@ -70,15 +68,27 @@ def load_dataset(root):
 
 
 def get_scores(wav, profiles):
-    result = speakers.identify(
-        wav, profiles, threshold=0, margin=0, threshold_tolerance=0
-    )
+    result = speakers.identify(wav, profiles, threshold=0, margin=0)
     return result["scores"] or {}
 
 
 def predict(scores, threshold):
-    effective_threshold = max(0.62, threshold - 0.10)
-    return speakers.decision(scores, effective_threshold, MARGIN)[0]
+    # Same rule as the application: no hidden tolerance or floor.
+    return speakers.decision(scores, threshold, speakers.default_margin())[0]
+
+
+def split_tune_test(samples):
+    """Alternate held-out files per true label into tuning and test halves.
+
+    Choosing the threshold and reporting accuracy on the same clips is
+    optimistic; the report uses the test half only when both halves exist.
+    """
+    tune, test, seen = [], [], {}
+    for sample in sorted(samples, key=lambda item: item["name"]):
+        index = seen.get(sample["truth"], 0)
+        (tune if index % 2 == 0 else test).append(sample)
+        seen[sample["truth"]] = index + 1
+    return tune, test
 
 
 def summarize(samples, threshold, speaker_names, unknown_count):
@@ -87,7 +97,7 @@ def summarize(samples, threshold, speaker_names, unknown_count):
         for sample in samples
     ]
     labels = sorted(speaker_names, key=str.casefold)
-    labels.append("Inconnu")
+    labels.append(speakers.UNKNOWN)
     matrix = {truth:{guess:0 for guess in labels} for truth in labels}
     for item in predictions:
         matrix.setdefault(item["truth"], {guess:0 for guess in labels})
@@ -103,7 +113,7 @@ def summarize(samples, threshold, speaker_names, unknown_count):
         }
     correct = sum(item["truth"] == item["prediction"] for item in predictions)
     false_positives = sum(
-        item["truth"] == "Inconnu" and item["prediction"] != "Inconnu"
+        item["truth"] == speakers.UNKNOWN and item["prediction"] != speakers.UNKNOWN
         for item in predictions
     )
     return {
@@ -122,7 +132,7 @@ def tune_threshold(samples, speaker_names, unknown_count):
     if not unknown_count:
         return None
     candidates = []
-    for percent in range(72, 101):
+    for percent in range(40, 100):
         result = summarize(samples, percent/100, speaker_names, unknown_count)
         if result["unknown_false_positives"] == 0:
             candidates.append(result)
@@ -159,7 +169,7 @@ def mixed_preview(path, profiles, threshold):
             clip = wav[offset:min(offset+3*SR, last)]
             if len(clip) < int(.5*SR):
                 continue
-            result = speakers.identify(clip, profiles, threshold, MARGIN)
+            result = speakers.identify(clip, profiles, threshold, speakers.default_margin())
             rows.append({
                 "start":round(offset/SR, 2),
                 "end":round(min(offset+len(clip), last)/SR, 2),
@@ -191,10 +201,15 @@ def main():
         {**sample, "scores":get_scores(sample["wav"], profiles)}
         for sample in raw_samples
     ]
-    default = summarize(samples, DEFAULT_THRESHOLD, profiles, unknown_count)
-    tuned = tune_threshold(samples, profiles, unknown_count)
-    selected_threshold = tuned["threshold"] if tuned else DEFAULT_THRESHOLD
-    selected = tuned or default
+    tune_samples, test_samples = split_tune_test(samples)
+    independent = bool(test_samples) and any(s["truth"] == "Inconnu" for s in tune_samples)
+    if not independent:
+        tune_samples = test_samples = samples
+    default_threshold = speakers.default_threshold()
+    default = summarize(test_samples, default_threshold, profiles, unknown_count)
+    tuned = tune_threshold(tune_samples, profiles, unknown_count)
+    selected_threshold = tuned["threshold"] if tuned else default_threshold
+    selected = summarize(test_samples, selected_threshold, profiles, unknown_count) if tuned else default
 
     noise_file = args.noise_file or args.data/"room-noise.wav"
     noise_result = {"available":False,"reason":"record room-noise.wav to measure classroom-noise impact"}
@@ -222,10 +237,18 @@ def main():
         "data_root":str(args.data),
         "speakers":counts,
         "unknown_clips":unknown_count,
-        "default_threshold":DEFAULT_THRESHOLD,
+        "speaker_model":speakers.current_model(),
+        "default_threshold":default_threshold,
+        "default_margin":speakers.default_margin(),
         "tuned_threshold":selected_threshold if tuned else None,
+        "independent_test_split":independent,
+        "split_note":(
+            "threshold tuned on half of the held-out clips, accuracy reported on the other half"
+            if independent else
+            "too few held-out clips to split: tuned and reported on the same clips (optimistic)"
+        ),
         "tuning_note":(
-            "selected by maximum held-out accuracy with zero unknown false positives"
+            "selected by maximum tuning-half accuracy with zero unknown false positives"
             if tuned else
             "no threshold met the zero-false-positive constraint"
             if unknown_count else

@@ -2,8 +2,10 @@
 import logging
 import numpy as np
 from .acoustics import SR, dbfs
+from .compat import ensure_av_importable
 
 log = logging.getLogger("voicescope.vad")
+SILENCE_DBFS = -75
 
 
 def _webrtc_regions(wav):
@@ -41,6 +43,7 @@ def _webrtc_regions(wav):
 
 
 def _silero_regions(wav):
+    ensure_av_importable()
     from faster_whisper.vad import get_speech_timestamps, VadOptions
     parts = get_speech_timestamps(
         np.asarray(wav, dtype=np.float32),
@@ -51,10 +54,17 @@ def _silero_regions(wav):
 
 
 def speech_regions(wav):
-    if dbfs(wav) <= -75:
+    if dbfs(wav) <= SILENCE_DBFS:
         return [], "silence"
     try:
         return _silero_regions(wav)
     except Exception as exc:
         log.warning("Silero VAD unavailable; using WebRTC VAD fallback: %s", exc)
         return _webrtc_regions(wav)
+
+
+def speech_audio(wav, regions):
+    """Concatenate VAD regions (used for enrollment and live identification)."""
+    if not regions:
+        return np.array([], dtype=np.float32)
+    return np.concatenate([wav[int(a*SR):int(b*SR)] for a, b in regions]).astype(np.float32)

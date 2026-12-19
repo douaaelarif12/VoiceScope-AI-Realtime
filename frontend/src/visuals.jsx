@@ -12,10 +12,10 @@ import {
   Cell,
 } from "recharts";
 const tooltip = {
-  background: "#172238",
-  border: "1px solid #36445e",
+  background: "#FFFFFF",
+  border: "1px solid #D6D3CD",
   borderRadius: 10,
-  color: "#f4f6ff",
+  color: "#1C1917",
 };
 export function SignalChart({ data, x, y, second, unit }) {
   return (
@@ -25,7 +25,7 @@ export function SignalChart({ data, x, y, second, unit }) {
           data={data}
           margin={{ left: 4, right: 15, top: 15, bottom: 10 }}
         >
-          <CartesianGrid stroke="#28354c" vertical={false} />
+          <CartesianGrid stroke="#E7E5E4" vertical={false} />
           <XAxis
             dataKey={x}
             type="number"
@@ -34,11 +34,11 @@ export function SignalChart({ data, x, y, second, unit }) {
               `${Math.round(v)}${x === "hz" ? " Hz" : " s"}`
             }
             minTickGap={55}
-            stroke="#a6b4cb"
+            stroke="#78716C"
           />
           <YAxis
             width={55}
-            stroke="#a6b4cb"
+            stroke="#78716C"
             tickFormatter={(v) => Number(v).toFixed(1)}
           />
           <Tooltip
@@ -50,7 +50,7 @@ export function SignalChart({ data, x, y, second, unit }) {
           />
           <Line
             dataKey={y}
-            stroke="#22d3ee"
+            stroke="#1E3A8A"
             dot={false}
             isAnimationActive={false}
             strokeWidth={1.5}
@@ -58,7 +58,7 @@ export function SignalChart({ data, x, y, second, unit }) {
           {second && (
             <Line
               dataKey={second}
-              stroke="#818cf8"
+              stroke="#8FB0EE"
               dot={false}
               isAnimationActive={false}
             />
@@ -74,9 +74,9 @@ export function Participation({ data, label = "Temps de parole" }) {
     <div role="img" aria-label={`Graphique : ${label.toLowerCase()} par nom`}>
       <ResponsiveContainer width="100%" height={230}>
         <BarChart data={sorted}>
-          <XAxis dataKey="nom" stroke="#a6b4cb" interval={0} />
+          <XAxis dataKey="nom" stroke="#78716C" interval={0} />
           <YAxis
-            stroke="#a6b4cb"
+            stroke="#78716C"
             tickFormatter={(value) => `${Number(value).toFixed(0)} s`}
           />
           <Tooltip
@@ -87,7 +87,7 @@ export function Participation({ data, label = "Temps de parole" }) {
             {sorted.map((entry) => (
               <Cell
                 key={entry.nom}
-                fill={entry.nom === "Inconnu" ? "#64748b" : "#818cf8"}
+                fill={entry.nom === "Inconnue" ? "#A8A29E" : "#1E3A8A"}
               />
             ))}
           </Bar>
@@ -128,9 +128,14 @@ export function Spectrogram({ data }) {
       for (let y = 0; y < h; y++) {
         const v = Math.max(0, Math.min(1, (data.db[y][x] + 100) / 100)),
           i = ((h - 1 - y) * w + x) * 4;
-        img.data[i] = Math.round(20 + 95 * v);
-        img.data[i + 1] = Math.round(20 + 195 * v);
-        img.data[i + 2] = Math.round(45 + 190 * v);
+        // Studio Tactile scale: ivory paper → navy → ink navy.
+        const [r, g, bl] =
+          v < 0.5
+            ? [246 - 432 * v, 244 - 372 * v, 239 - 202 * v]
+            : [30 - 40 * (v - 0.5), 58 - 80 * (v - 0.5), 138 - 180 * (v - 0.5)];
+        img.data[i] = Math.round(r);
+        img.data[i + 1] = Math.round(g);
+        img.data[i + 2] = Math.round(bl);
         img.data[i + 3] = 255;
       }
     ctx.putImageData(img, 0, 0);
@@ -159,10 +164,9 @@ export function Spectrogram({ data }) {
     <div>
       <div className="spectrogram">
         <span>
-          8 kHz
-          <br />
-          <br />
-          <br />0 Hz
+          <b>8 kHz</b>
+          <b>4 kHz</b>
+          <b>0 Hz</b>
         </span>
         <canvas
           ref={ref}

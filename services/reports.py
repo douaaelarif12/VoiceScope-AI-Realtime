@@ -12,11 +12,20 @@ def csv_safe(value):
     return "'"+text if text.lstrip().startswith(("=","+","-","@")) else text
 
 
+META_FIELDS = (("professeur","Professeur"),("classe","Classe"),("matiere","Matière"),
+               ("salle","Salle"),("seance","Séance"))
+
+
+def metadata_lines(result):
+    options = result.get("options") or {}
+    return [f"{label} : {options[key]}" for key, label in META_FIELDS if options.get(key)]
+
+
 def export(result, format):
     if format == "json":
         return json.dumps(result,ensure_ascii=False,allow_nan=False,indent=2).encode(), "application/json"
     if format == "txt":
-        lines = ["VoiceScope AI - Transcription", result["date"], *result["warnings"], ""]
+        lines = ["VoiceScope AI - Transcription", result["date"], *metadata_lines(result), *result["warnings"], ""]
         lines += [f'{s["locuteur"]} [{s["debut"]:.2f} - {s["fin"]:.2f} s]'+
                   (f' ({s["raison"]})' if s["raison"] else '')+f'\n{s["texte"]}\n' for s in result["transcriptions"]]
         return "\n".join(lines).encode("utf-8"), "text/plain; charset=utf-8"
@@ -79,6 +88,7 @@ def pdf(result):
             drawing.add(String(425,12,f"{xmax:.1f}",fontName="VoiceScope",fontSize=7))
         return drawing
     story=[p("VoiceScope AI",True),p("Rapport d'analyse d'enregistrement"),p(f'Date UTC : {result["date"]} | Durée : {result["duree"]:.2f} s'),
+           *[p(line) for line in metadata_lines(result)],
            p(f'VAD : {result["vad"]} | Classification : {result["classifier"]} | Traitement : {result["processing_seconds"]:.2f} s'),
            p("Mesures acoustiques",True)]
     a=result["acoustics"]

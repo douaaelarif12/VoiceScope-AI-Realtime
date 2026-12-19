@@ -33,6 +33,9 @@ except ImportError:  # Keep the local app usable when the optional SciPy wheel i
 SR = 16000
 MAX_BYTES = 32 * 1024 * 1024
 MAX_SECONDS = 300
+# Decoded-size budget: 5 min of 48 kHz stereo. A small compressed file (FLAC of
+# silence, 8 channels at 192 kHz) could otherwise expand to ~1.8 GB of float32.
+MAX_DECODED_SAMPLES = MAX_SECONDS * 48000 * 2
 
 
 def read_wav(raw):
@@ -48,6 +51,8 @@ def read_wav(raw):
                 raise ValueError("Audio limité à 5 minutes et 8 canaux.")
             if audio.samplerate > 192000:
                 raise ValueError("Fréquence d'échantillonnage trop élevée.")
+            if audio.frames * audio.channels > MAX_DECODED_SAMPLES:
+                raise ValueError("Audio trop volumineux une fois décodé (5 min en 48 kHz stéréo maximum).")
             data = audio.read(dtype="float32", always_2d=True).mean(axis=1)
             rate = audio.samplerate
     except (RuntimeError, sf.LibsndfileError) as exc:
@@ -92,7 +97,8 @@ def analyse_frequency(wav):
             "niveaux": levels, "sample_rate": SR, "floor_dbfs": -120}
 
 
-def alerts(levels, moderate=-35., high=-20., sustain=3.):
+def alerts(levels, high=-20., sustain=3.):
+    """Sustained red-threshold exceedances; the orange threshold is display-only."""
     events, start, end = [], None, None
     for frame in levels:
         if frame["dbfs"] >= high:

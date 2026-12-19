@@ -2,54 +2,55 @@
 setlocal
 cd /d "%~dp0"
 
-set "PYTHON=python"
+rem 1. Environnement Python : .venv du projet, puis celui du dossier parent.
+set "PYTHON="
 if exist ".venv\Scripts\python.exe" set "PYTHON=%CD%\.venv\Scripts\python.exe"
-
-where npm.cmd >nul 2>nul
-if errorlevel 1 (
-    echo ERROR: npm is not installed or is not on PATH. Install Node.js LTS, then retry.
+if not defined PYTHON if exist "..\.venv\Scripts\python.exe" set "PYTHON=%CD%\..\.venv\Scripts\python.exe"
+if not defined PYTHON (
+    echo ERREUR : aucun environnement .venv trouve ici ni dans le dossier parent.
+    echo Creer-le avec : py -3.12 -m venv .venv   puis installer les dependances ^(README.md^).
     pause
     exit /b 1
 )
 
 "%PYTHON%" -c "import sys; sys.exit(0 if sys.version_info[:2] == (3, 12) else 1)"
 if errorlevel 1 (
-    echo ERROR: VoiceScope requires the tested Python 3.12 environment. Activate or recreate .venv.
+    echo ERREUR : VoiceScope est teste avec Python 3.12. Recreer .venv avec : py -3.12 -m venv .venv
     pause
     exit /b 1
 )
 
-echo Building the VoiceScope frontend...
+rem 2. Interface : reconstruite si npm et node_modules sont presents, sinon build livre.
+where npm.cmd >nul 2>nul
+if errorlevel 1 goto :prebuilt
+if not exist "frontend\node_modules" goto :prebuilt
+echo Construction de l'interface VoiceScope...
 call npm.cmd --prefix frontend run build
 if errorlevel 1 (
-    echo ERROR: Frontend build failed. Read the npm output above.
+    echo ERREUR : la construction de l'interface a echoue. Lire la sortie npm ci-dessus.
     pause
     exit /b 1
 )
+goto :serve
 
-if not defined LOCALAPPDATA (
-    echo ERROR: LOCALAPPDATA is not defined; cannot locate the verified YAMNet cache.
+:prebuilt
+if not exist "frontend\dist\index.html" (
+    echo ERREUR : interface absente. Installer Node.js puis executer : cd frontend ^&^& npm ci ^&^& npm run build
     pause
     exit /b 1
 )
-set "TFHUB_CACHE_DIR=%LOCALAPPDATA%\VoiceScope\tfhub-cache"
-if not exist "%TFHUB_CACHE_DIR%" mkdir "%TFHUB_CACHE_DIR%"
-if errorlevel 1 (
-    echo ERROR: Could not create the YAMNet cache at "%TFHUB_CACHE_DIR%".
-    pause
-    exit /b 1
-)
+echo npm ou node_modules absent : utilisation de l'interface deja construite ^(frontend\dist^).
 
+:serve
 echo.
-echo VoiceScope frontend built and served by the backend.
-echo YAMNet cache: %TFHUB_CACHE_DIR%
-echo Open http://localhost:8000 after model startup completes.
-echo Model failures are printed as DEMO BLOCKED OR DEGRADED in this window.
-echo Press Ctrl+C here to stop the backend.
+echo Ouvrir http://localhost:8000 : l'interface repond tout de suite.
+echo Les modeles se prechauffent en arriere-plan ; attendre la ligne MODEL_STARTUP ... ready=True.
+echo Les problemes de modeles apparaissent ici sous la forme DEMO BLOCKED OR DEGRADED.
+echo Ctrl+C pour arreter le serveur.
 echo.
 "%PYTHON%" -m uvicorn server:app --host 127.0.0.1 --port 8000
 if errorlevel 1 (
-    echo ERROR: VoiceScope backend exited. Read the startup error above.
+    echo ERREUR : le serveur VoiceScope s'est arrete. Lire l'erreur ci-dessus.
     pause
     exit /b 1
 )

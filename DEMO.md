@@ -3,22 +3,32 @@
 ## Before the session
 
 1. Use the Windows laptop with the tested `.venv` and `frontend\node_modules`.
-2. Double-click `lancer.bat`. It builds the frontend and starts the local API.
-3. Wait for `MODEL_STARTUP ... ready=True` in the launcher window, then open
-   `http://localhost:8000`. A model-status banner means the app is not ready;
-   do not present speaker attribution as working while that banner is visible.
+2. Double-click `lancer.bat`. It builds the frontend when npm and
+   `frontend\node_modules` exist (otherwise it serves `frontend\dist`) and
+   starts the local API.
+3. Open `http://localhost:8000` right away: models warm up in the background
+   (about 35 s on the test laptop once weights are cached; several minutes on
+   the very first launch). Wait for `MODEL_STARTUP ... ready=True` in the
+   launcher window or for the "Préchauffage" banner to disappear. A red
+   model-status banner means the app is degraded; do not present speaker
+   attribution as working while it is visible.
 4. In Settings, confirm the model checks are green. Keep the launcher window
    open during the demo.
 
 ## Suggested order
 
-1. Open **Audio Analysis** and click **Charger l’échantillon de démonstration**.
+1. In **Settings**, set the language to **English** or **Automatique**: the
+   bundled sample is mostly English. Forcing French on it produces a poor
+   transcript (that is a correct demonstration of Whisper's limits, not a bug).
+   Then open **Audio Analysis** and click **Charger l’échantillon de démonstration**.
    The bundled WAV is synthetic: it demonstrates the analysis flow, not
    classroom detection quality or real speaker identification.
 2. Click **Lancer l’analyse**. Show transcription, acoustic graphs, sound
    events, and the available report exports.
 3. If profiles are part of the presentation, enroll only consenting
-   participants using separate, quiet 10–15 second recordings. Do not enroll
+   participants (the consent checkbox is mandatory) using separate, quiet
+   10–15 second recordings. A take needs 6 seconds of detected speech and the
+   profile needs 12 seconds in total before it is used. Do not enroll
    the synthetic fallback sample as a real person.
 4. Use **Voice Profiles** and **Analytics** to show the enrolled profiles and
    analysis outputs.
@@ -44,7 +54,7 @@ reported by the status check.
 
 - Do not use overlapping speech to demonstrate speaker identity.
 - Avoid utterances shorter than 3 seconds for attribution; clips below
-  0.5 seconds are rejected as too short. These are engineering limits, not
+  1 second are always labelled **Inconnue**. These are engineering limits, not
   guarantees of accuracy above those durations.
 - Similar voices, distant microphones, and classroom reverberation have not
   been evaluated with participant recordings.
@@ -79,9 +89,11 @@ data/demo/
 
 Use at least two enrolled speakers, at least one held-out clip per speaker,
 and clips from un-enrolled voices under `unknown\heldout` to select a threshold
-with zero unknown false positives. Enrollment clips need at least 3 seconds of
-speech; 10–15 seconds is recommended. `mixed.wav` produces predictions only:
-accuracy requires ground-truth speaker/time labels. `room-noise.wav` should be
+with zero unknown false positives. Use 10–15 second enrollment takes containing
+at least 6 seconds of detected speech; a usable profile needs 12 seconds total.
+`mixed.wav` produces predictions only: accuracy requires ground-truth
+speaker/time labels.
+`room-noise.wav` should be
 an actual room recording; the script mixes it at the requested SNR, which is
 not a calibrated dB SPL measurement.
 
@@ -91,10 +103,12 @@ Run the local evaluation after adding the recordings:
 .\.venv\Scripts\python.exe scripts\evaluate_demo_data.py --data data\demo --noise-file data\demo\room-noise.wav --noise-snr-db 10
 ```
 
-The current threshold is **0.68** in the UI, schema, and FastAPI forms. It is
-only a consistent provisional default; it has not been tuned on demo
-participants. Do not report it as the best threshold until the evaluator has
-real held-out and unknown clips.
+With empty Settings fields, the current ECAPA calibration is **0.55** with a
+margin of **0.05** (Resemblyzer optionnel : 0.80 / 0.05). The evaluator reads
+the calibration of the active model, tunes a candidate on half of the held-out
+clips and reports accuracy on the other half. Do not report it as the best
+threshold for classroom participants until real held-out and unknown clips
+have been evaluated.
 
 ## Rehearsal checks
 

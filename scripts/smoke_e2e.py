@@ -6,6 +6,7 @@ import io
 import json
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import soundfile as sf
@@ -14,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from fastapi.testclient import TestClient
 from services.acoustics import SR, read_wav
+from services import speakers
 from services.speakers import ProfileStore
 import server
 
@@ -36,16 +38,22 @@ def main():
     with tempfile.TemporaryDirectory(prefix="e2e-", dir="tmp") as directory:
         server.store = ProfileStore(Path(directory)/"voices.json")
         server.results.clear()
-        with TestClient(server.app) as client:
-            health = client.get("/api/etat")
-            health.raise_for_status()
-            health_data = health.json()
+        with TestClient(server.app, base_url="http://localhost") as client:
+            # Models warm up in a background thread: wait for the cached status.
+            deadline = time.monotonic() + 1800
+            while True:
+                health = client.get("/api/etat")
+                health.raise_for_status()
+                health_data = health.json()
+                if not health_data["warming"] or time.monotonic() > deadline:
+                    break
+                time.sleep(5)
             if not health_data["ready"]:
                 raise RuntimeError(f"Model inference checks failed: {health_data['models']}")
 
             enrolled = client.post(
                 "/api/personnes",
-                data={"nom":"Demo synthétique"},
+                data={"nom":"Demo synthétique", "consentement":"true"},
                 files={"audio":("enrollment.wav", encode_wav(wav[:15*SR]), "audio/wav")},
             )
             enrolled.raise_for_status()
@@ -56,13 +64,13 @@ def main():
                     "modele":"base",
                     "langue":"en",
                     "classification":"true",
-                    "seuil":"0.68",
+                    "seuil":str(speakers.default_threshold()),
                 },
                 files={"audio":("voicescope-demo.wav", sample_path.read_bytes(), "audio/wav")},
             )
             response.raise_for_status()
             result = response.json()
-            if not result["stt"] or result["classifier"] != "YAMNet":
+            if not result["stt"] or not result["classifier"].startswith("YAMNet"):
                 raise RuntimeError("Real transcription or YAMNet analysis did not complete.")
 
             exports = {}

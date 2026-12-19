@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState, lazy, Suspense } from "react";
 import {
-  Activity,
   LayoutDashboard,
   Users,
   AudioLines,
@@ -15,6 +14,7 @@ import {
   ArrowUpRight,
 } from "lucide-react";
 import AudioInput from "./AudioInput.jsx";
+import SessionScore from "./SessionScore.jsx";
 import { api } from "./api.js";
 
 const visual = (name) => {
@@ -47,8 +47,8 @@ const defaults = {
   modele: "base",
   langue: "fr",
   fenetre: 3,
-  seuil: 0.68,
-  ecart: 0.05,
+  seuil: null,
+  ecart: null,
   classification: true,
   sound_threshold: 0.3,
   moderate_dbfs: -35,
@@ -59,12 +59,33 @@ const clock = (v) =>
   `${String(Math.floor(v / 60)).padStart(2, "0")}:${(v % 60).toFixed(1).padStart(4, "0")}`;
 const number = (v, unit = "", digits = 1) =>
   v == null ? "—" : `${v.toFixed(digits)}${unit}`;
-const colors = ["#818cf8", "#22d3ee", "#34d399"];
+const LANGUAGES = {
+  fr: "Français",
+  darija_fr: "Darija + français (mélangés)",
+  darija: "Darija marocaine (الدارجة)",
+  ar: "Arabe standard (العربية)",
+  en: "Anglais",
+  es: "Espagnol",
+  auto: "Détection automatique",
+};
+const DIALECT = new Set(["darija", "darija_fr"]);
+const colors = ["#1C1917", "#C2410C", "#0F766E", "#1E3A8A", "#B45309", "#7C3AED", "#BE185D", "#4D7C0F"];
+const pageMeta = {
+  Overview: ["Console d'observation", "Synthèse acoustique et participation", "Suivi du niveau sonore, des fréquences dominantes et des prises de parole en salle de classe."],
+  "Voice Profiles": ["Empreintes ECAPA-TDNN", "Voice Profiles", "Empreintes vocales de référence pour l'identification des locuteurs, sans limite de nombre."],
+  "Audio Analysis": ["Studio de capture · 16 kHz", "Audio Analysis", "Enregistrez une séance en direct ou importez un fichier audio pour lancer la transcription et l'identification des locuteurs."],
+  Transcription: ["Whisper + ECAPA", "Transcription", "Dialogue horodaté par locuteur, avec scores de similarité et raison de chaque « Inconnue »."],
+  Analytics: ["Participation et sons", "Analytics", "Temps de parole, énergie vocale, catégories sonores et historique local des analyses."],
+  Reports: ["Exports", "Reports", "Téléchargez le rapport de la séance en PDF, TXT, CSV ou JSON."],
+  Schedule: ["Emploi du temps", "Schedule", "Séances de cours enregistrées dans ce navigateur, pour rattacher une analyse à un cours."],
+  Settings: ["Paramètres d'analyse", "Settings", "Modèles, langue, règles d'identification vocale et seuils acoustiques."],
+};
 
 export default function App() {
   const [page, setPage] = useState("Overview"),
     [status, setStatus] = useState(null),
     [people, setPeople] = useState([]);
+  const [consent, setConsent] = useState(false);
   const [name, setName] = useState(""),
     [voice, setVoice] = useState(null),
     [audio, setAudio] = useState(null),
@@ -96,10 +117,10 @@ export default function App() {
       return defaults;
     }
   });
-  const refresh = async () => {
+  const refresh = async (verifier = false) => {
     try {
       const [s, p, h] = await Promise.all([
-        api.etat(),
+        api.etat(verifier),
         api.personnes(),
         api.sessions(),
       ]);
@@ -111,9 +132,19 @@ export default function App() {
       setNotice({ error: true, text: e.message });
     }
   };
+  // Each page opens at the top (the navigation bar stays sticky).
+  useEffect(() => {
+    window.scrollTo({ top: 0 });
+  }, [page]);
   useEffect(() => {
     refresh();
   }, []);
+  // Models warm up in the background: poll the cached status until done.
+  useEffect(() => {
+    if (!status?.warming) return undefined;
+    const timer = setTimeout(() => refresh(), 5000);
+    return () => clearTimeout(timer);
+  }, [status]);
   useEffect(() => {
     localStorage.setItem("voicescope-settings", JSON.stringify(options));
   }, [options]);
@@ -180,11 +211,12 @@ export default function App() {
     try {
       const data = await api.transcrireDirect(blob, options, offset);
       setLiveLanguage(data.langue || options.langue);
-      setLiveSpeaker(data.speaker?.locuteur || "Inconnue");
       if (data.warnings?.length) {
         setNotice({ error: true, text: data.warnings.join(" ") });
       }
       if (data.segments.length) {
+        // A silent block keeps the last decision instead of showing "Inconnue".
+        setLiveSpeaker(data.speaker?.locuteur || "Inconnue");
         setLiveTranscript((current) => [...current, ...data.segments]);
       }
     } finally {
@@ -193,10 +225,16 @@ export default function App() {
   };
   const add = () =>
     run(async () => {
-      const r = await api.ajouter(name.trim(), voice);
+      const r = await api.ajouter(name.trim(), voice, consent);
       setPeople(r.personnes);
       setVoice(null);
-      setNotice({ text: `Échantillon ajouté pour ${r.nom}.` });
+      setConsent(false);
+      const profile = r.personnes.find((p) => p.nom.toLowerCase() === r.nom.toLowerCase());
+      setNotice({
+        text: profile?.pret
+          ? `Échantillon ajouté : le profil ${r.nom} est prêt.`
+          : `Échantillon ajouté pour ${r.nom} : encore ${profile?.secondes_manquantes ?? "?"} s de voix à enregistrer.`,
+      });
     });
   const addSchedule = () => {
     if (!scheduleDraft.professeur.trim() || !scheduleDraft.classe.trim() || !scheduleDraft.matiere.trim()) return;
@@ -216,7 +254,7 @@ export default function App() {
         : "green"
     : "off";
   const dominantSpeaker = result?.statistics
-    .filter((s) => s.nom !== "Inconnu")
+    .filter((s) => s.nom !== "Inconnue")
     .sort((x, y) => y.secondes - x.secondes)[0]?.nom;
   const speakingRanking = [...(result?.statistics || [])].sort(
     (a, b) => b.secondes - a.secondes,
@@ -226,8 +264,8 @@ export default function App() {
     noiseLeader ||
     dominantSpeaker ||
     (result
-      ? result.statistics.some((s) => s.nom === "Inconnu")
-        ? "Inconnu"
+      ? result.statistics.some((s) => s.nom === "Inconnue")
+        ? "Inconnue"
         : "Aucune voix détectée"
       : "—");
   const empty = (
@@ -242,6 +280,42 @@ export default function App() {
         Analyser un enregistrement <ArrowUpRight size={16} />
       </button>
     </div>
+  );
+  const pipeline = [
+    ["Capter", "Micro ou fichier, converti en 16 kHz mono dans le navigateur."],
+    ["Repérer la parole", "Silero VAD sépare la voix des silences."],
+    ["Transcrire", "Whisper écrit chaque phrase, horodatée."],
+    ["Reconnaître les voix", "ECAPA compare chaque passage aux profils, sinon « Inconnue »."],
+    ["Écouter la salle", "YAMNet repère applaudissements, rires, coups…"],
+    ["Rendre compte", "Rapport PDF, TXT, CSV ou JSON, généré sur ce poste."],
+  ];
+  const welcome = (
+    <section className="welcome">
+      <div className="welcome-copy">
+        <h2>Votre classe, lue comme une partition.</h2>
+        <p>
+          VoiceScope écoute une séance, repère qui parle et quand, transcrit
+          les échanges et mesure l'ambiance sonore. Tout reste sur cet
+          ordinateur.
+        </p>
+        <div className="row">
+          <button className="btn primary" onClick={() => setPage("Audio Analysis")}>
+            Analyser une séance
+          </button>
+          <button className="btn" onClick={() => setPage("Voice Profiles")}>
+            Enregistrer une voix
+          </button>
+        </div>
+      </div>
+      <ol className="pipeline" aria-label="Étapes de l'analyse">
+        {pipeline.map(([title, text]) => (
+          <li key={title}>
+            <strong>{title}</strong>
+            <span>{text}</span>
+          </li>
+        ))}
+      </ol>
+    </section>
   );
   const settings = (
     <section className="card">
@@ -268,14 +342,7 @@ export default function App() {
             value={options.langue}
             onChange={(e) => setOptions({ ...options, langue: e.target.value })}
           >
-            {Object.entries({
-              fr: "Français",
-              en: "English",
-              ar: "العربية",
-              darija: "الدارجة المغربية",
-              es: "Español",
-              auto: "Automatique",
-            }).map(([v, l]) => (
+            {Object.entries(LANGUAGES).map(([v, l]) => (
               <option value={v} key={v}>
                 {l}
               </option>
@@ -283,8 +350,8 @@ export default function App() {
           </select>
         </label>
         {Object.entries({
-          seuil: ["Seuil minimal d'attribution vocale", 0, 1, 0.01],
-          ecart: ["Marge signalée entre profils proches", 0, 1, 0.01],
+          seuil: [`Seuil d'attribution vocale (vide = calibré${status?.seuil_calibre ? ` ${status.seuil_calibre}` : ""})`, 0, 1, 0.01],
+          ecart: [`Marge entre les deux meilleurs profils (vide = ${status?.ecart_calibre ?? "calibrée"})`, 0, 1, 0.01],
           fenetre: ["Fenêtre vocale (secondes)", 1, 10, 0.5],
           sound_threshold: ["Score YAMNet minimal", 0, 1, 0.05],
           moderate_dbfs: ["Seuil orange (dBFS)", -120, 0, 1],
@@ -298,19 +365,29 @@ export default function App() {
               min={min}
               max={max}
               step={step}
-              value={options[key]}
+              value={options[key] ?? ""}
+              placeholder="automatique"
               onChange={(e) =>
-                setOptions({ ...options, [key]: Number(e.target.value) })
+                setOptions({
+                  ...options,
+                  [key]:
+                    e.target.value === "" && (key === "seuil" || key === "ecart")
+                      ? null
+                      : Number(e.target.value),
+                })
               }
             />
           </label>
         ))}
       </div>
       <p className="hint">
-        Un profil est nommé si son score atteint le seuil minimal (avec une
-        tolérance de 0,10, sans descendre sous 0,62). Si deux profils sont
-        proches et dépassent ce seuil, le meilleur score est retenu ; sinon,
-        le résultat est « Inconnu ».
+        Modèle vocal : {status?.modele_vocal || "…"}. Une voix est nommée
+        seulement si son score atteint le seuil, dépasse le deuxième profil
+        d'au moins la marge, et si toute la fenêtre confirme la même
+        personne. Dans tous les autres cas, le résultat est « Inconnue », avec
+        la raison affichée. Laissez les deux champs vides pour utiliser les
+        valeurs calibrées (moins de 1 % de noms faux sur le corpus de test) ;
+        un seuil plus bas nomme plus souvent, mais se trompe plus souvent.
       </p>
       <label>
         <input
@@ -338,18 +415,25 @@ export default function App() {
   );
   return (
     <div className="app">
-      <aside className="sidebar">
-        <div className="brand">
-          <span className="brand-icon">
-            <AudioLines />
-          </span>
-          <div>
-            VoiceScope <b>AI</b>
-            <small>CLASSROOM INTELLIGENCE</small>
+      <header className="topbar">
+        <div className="topbar-row">
+          <div className="brand">
+            <span className="brand-icon">
+              <AudioLines size={20} />
+            </span>
+            <div>
+              VoiceScope AI
+              <small>Instrument acoustique · classe</small>
+            </div>
           </div>
+          <button
+            className="btn primary cta"
+            onClick={() => setPage("Audio Analysis")}
+          >
+            <span className="cta-dot" /> Nouvelle analyse
+          </button>
         </div>
-        <div className="nav-caption">WORKSPACE</div>
-        <nav>
+        <nav aria-label="Navigation principale">
           {navigation.map(([label, Icon]) => (
             <button
               key={label}
@@ -357,41 +441,25 @@ export default function App() {
               className={page === label ? "active" : ""}
               onClick={() => setPage(label)}
             >
-              <Icon size={19} />
+              <Icon size={16} />
               {label}
             </button>
           ))}
         </nav>
-        <div className="privacy">
-          <ShieldCheck size={22} />
-          <strong>Votre espace local</strong>
-          <p>
-            Les enregistrements sont traités ici. Profils et dix dernières
-            analyses restent sur disque.
-          </p>
-        </div>
-        <div className="connection">
-          <i className={status ? "online" : ""} />
-          {status ? "API connectée" : "API hors ligne"}
-          <button className="link" onClick={refresh}>
-            Actualiser
-          </button>
-        </div>
-      </aside>
+      </header>
       <main>
-        <header>
+        {!(page === "Overview" && !result) && (
+        <div className="page-head">
           <div>
-            <div className="eyebrow">WORKSPACE / {page.toUpperCase()}</div>
-            <h1>{page}</h1>
-            <p>
-              Analyse d'enregistrement · Intelligence acoustique pour la classe
-            </p>
+            <div className="eyebrow">
+              {pageMeta[page][0]}
+              {result && <span className="eyebrow-tag">Séance analysée</span>}
+            </div>
+            <h1>{pageMeta[page][1]}</h1>
+            <p>{pageMeta[page][2]}</p>
           </div>
-          <span className="session-badge">
-            <span className="dot" />{" "}
-            {result ? "Séance analysée" : "Nouvelle séance"}
-          </span>
-        </header>
+        </div>
+        )}
         {notice && (
           <div
             role={notice.error ? "alert" : "status"}
@@ -407,7 +475,18 @@ export default function App() {
             </button>
           </div>
         )}
-        {status && !status.ready && (
+        {status?.storage_warnings?.map((w) => (
+          <div className="notice error" role="alert" key={w}>
+            {w}
+          </div>
+        ))}
+        {status?.warming && (
+          <div className="notice" role="status">
+            Préchauffage des modèles en arrière-plan (plusieurs minutes au
+            premier lancement). L'analyse sera disponible ensuite.
+          </div>
+        )}
+        {status && !status.ready && !status.warming && (
           <div className="notice error" role="alert">
             <div>
               <strong>Démo non prête : un ou plusieurs modèles sont indisponibles.</strong>
@@ -423,7 +502,9 @@ export default function App() {
                 <div>Le contrôle des modèles n'a pas confirmé leur disponibilité.</div>
               )}
             </div>
-            <button className="link" onClick={refresh}>Réessayer</button>
+            <button className="link" disabled={busy} onClick={() => run(() => refresh(true))}>
+              Revérifier
+            </button>
           </div>
         )}
         {busy && (
@@ -496,11 +577,24 @@ export default function App() {
             <div className="profile-grid">
               {people.map((p, i) => (
                 <section className="card profile" key={p.nom}>
-                  <span className="avatar" style={{ color: colors[i] }}>
+                  <span className="avatar" style={{ color: colors[i % colors.length] }}>
                     {p.nom[0].toUpperCase()}
                   </span>
                   <h2>{p.nom}</h2>
-                  <p>{p.echantillons} empreinte(s) vocales</p>
+                  <p>{p.echantillons * 3} s de voix enregistrées</p>
+                  {!p.compatible ? (
+                    <p className="profile-state warn">
+                      Créé avec l'ancien modèle vocal : supprimez-le puis
+                      réenregistrez cette personne.
+                    </p>
+                  ) : p.pret ? (
+                    <p className="profile-state ok">Prêt pour la reconnaissance</p>
+                  ) : (
+                    <p className="profile-state warn">
+                      Incomplet : encore {p.secondes_manquantes} s de voix à
+                      enregistrer. Non utilisé d'ici là.
+                    </p>
+                  )}
                   <button className="btn" onClick={() => setName(p.nom)}>
                     Ajouter un échantillon
                   </button>
@@ -525,9 +619,13 @@ export default function App() {
               <h2>Enregistrer un profil vocal</h2>
               <p className="hint">
                 Avec l'accord de la personne, enregistrez 10 à 15 secondes de
-                parole seule et claire. Une empreinte est calculée par tranche
-                complète de 3 secondes. Ajoutez plusieurs prises avec des
-                phrases différentes.
+                parole : une seule personne, au calme, à la distance habituelle
+                du micro. Il faut au moins 6 secondes de parole par prise et{" "}
+                {status?.secondes_profil ?? 12} secondes au total avant que le
+                profil soit utilisé. L'enregistrement est refusé s'il contient
+                plusieurs voix, ou s'il ressemble trop à un autre profil.
+                Idéalement, ajoutez une deuxième prise avec le micro de la
+                classe.
               </p>
               <label className="field">
                 Nom
@@ -539,9 +637,19 @@ export default function App() {
                 />
               </label>
               <AudioInput value={voice} onChange={setVoice} />
+              <label className="consent">
+                <input
+                  type="checkbox"
+                  checked={consent}
+                  onChange={(e) => setConsent(e.target.checked)}
+                />{" "}
+                La personne a donné son accord explicite pour l'enregistrement
+                de son empreinte vocale (donnée biométrique), conservée
+                localement et supprimable à tout moment.
+              </label>
               <button
                 className="btn primary"
-                disabled={busy || !voice || !name.trim()}
+                disabled={busy || !voice || !name.trim() || !consent}
                 onClick={add}
               >
                 Enregistrer l'empreinte
@@ -604,6 +712,26 @@ export default function App() {
                   {schedule.map((s) => <option value={s.id} key={s.id}>{s.jour} {s.debut} · {s.matiere} · {s.classe}</option>)}
                 </select>
               </label>
+              <label className="field">
+                Langue parlée
+                <select
+                  value={options.langue}
+                  onChange={(e) => setOptions({ ...options, langue: e.target.value })}
+                >
+                  {Object.entries(LANGUAGES).map(([v, l]) => (
+                    <option value={v} key={v}>{l}</option>
+                  ))}
+                </select>
+                {DIALECT.has(options.langue) && (
+                  <span className="hint">
+                    {status?.darija_specialise
+                      ? options.langue === "darija_fr"
+                        ? "Modèle spécialisé darija actif : chaque passage est envoyé au modèle darija ou au modèle français selon sa langue."
+                        : "Modèle spécialisé darija actif (Whisper affiné sur la darija marocaine)."
+                      : "Modèle spécialisé darija non installé : transcription approximative. Lancez scripts/download_darija_model.py, et choisissez Whisper « small »."}
+                  </span>
+                )}
+              </label>
               <AudioInput
                 value={audio}
                 onChange={setAudio}
@@ -648,7 +776,7 @@ export default function App() {
               </section>
               <button
                 className="btn primary"
-                disabled={!audio || busy}
+                disabled={!audio || busy || status?.warming}
                 onClick={analyse}
               >
                 <Play size={16} />
@@ -663,6 +791,7 @@ export default function App() {
             {result && (
               <>
                 <section className="card">
+                  <SessionContext options={result.options} />
                   <div className="section-title">
                     <h2>Transcription finalisée</h2>
                     <span className="pill">{result.langue || "Indisponible"}</span>
@@ -688,27 +817,29 @@ export default function App() {
         )}
         {page === "Overview" && (
           <>
-            <section className="welcome">
-              <div className="eyebrow">CHAQUE VOIX COMPTE</div>
-              <h2>
-                Une nouvelle façon
-                <br />
-                d'écouter votre classe.
-              </h2>
-              <p>Des signaux aux échanges : explorez votre séance.</p>
-              <button
-                className="btn primary"
-                onClick={() => setPage("Audio Analysis")}
-              >
-                Nouvelle analyse <ArrowUpRight size={17} />
-              </button>
-              <Activity className="welcome-art" aria-hidden="true" />
-            </section>
+            {result && (
+              <section className="card score-card">
+                <div className="score-head">
+                  <div>
+                    <h2>Partition de la séance</h2>
+                    <p className="hint">
+                      Qui a parlé, à quel moment, et avec quelle intensité.
+                    </p>
+                  </div>
+                  <time>
+                    {new Date(result.date).toLocaleDateString()} ·{" "}
+                    {clock(result.duree)}
+                  </time>
+                </div>
+                <SessionScore result={result} />
+              </section>
+            )}
+            {result && (
             <div className="kpis">
               {[
                 ["Niveau moyen", number(a?.dbfs, " dBFS")],
                 ["Fréquence dominante", number(a?.dominant_hz, " Hz", 0)],
-                ["Voix la plus sonore", speakerSummary],
+                ["Énergie vocale la plus forte", speakerSummary],
                 ["Durée analysée", result ? clock(result.duree) : "—"],
                 [
                   "Dépassements durables",
@@ -717,10 +848,11 @@ export default function App() {
               ].map(([label, value]) => (
                 <div className="kpi" key={label}>
                   <span>{label}</span>
-                  <strong>{value}</strong>
+                  <strong className={label.startsWith("Énergie") ? "" : "mono"}>{value}</strong>
                 </div>
               ))}
             </div>
+            )}
             {result ? (
               <>
                 <section className="card">
@@ -728,7 +860,7 @@ export default function App() {
                   <Participation data={result.statistics} />
                   <p className="hint">
                     Estimation fondée sur les segments parlés ; les voix non
-                    attribuées apparaissent sous « Inconnu ».
+                    attribuées apparaissent sous « Inconnue ».
                   </p>
                 </section>
                 <div className="two-col">
@@ -784,7 +916,7 @@ export default function App() {
                 <AcousticPanels a={a} />
               </>
             ) : (
-              empty
+              welcome
             )}
           </>
         )}
@@ -798,8 +930,9 @@ export default function App() {
                 </span>
               </div>
               <p className="hint">
-                Attribution prudente ; une phrase couvrant plusieurs voix reste
-                indéterminée.
+                Attribution prudente : sous le seuil, si deux profils sont trop
+                proches, ou si la phrase couvre plusieurs voix, la phrase reste
+                « Inconnue », avec la raison affichée.
               </p>
               {!result.transcriptions.length && (
                 <p className="empty-text">
@@ -816,7 +949,7 @@ export default function App() {
                           Math.max(
                             0,
                             people.findIndex((p) => p.nom === s.locuteur),
-                          ) % 3
+                          ) % colors.length
                         ],
                     }}
                   >
@@ -850,12 +983,12 @@ export default function App() {
               <>
                 <div className="two-col">
                   <section className="card">
-                    <h2>Qui produit le plus de bruit vocal ?</h2>
+                    <h2>Énergie vocale par profil (indicatif)</h2>
                     <div className="noise-leader">
                       <strong>
                         {result.locuteur_bruit_principal ||
-                          (result.statistics.some((s) => s.nom === "Inconnu")
-                            ? "Inconnu"
+                          (result.statistics.some((s) => s.nom === "Inconnue")
+                            ? "Inconnue"
                             : "Aucune voix détectée")}
                       </strong>
                       {result.locuteur_bruit_principal && (() => {
@@ -870,7 +1003,9 @@ export default function App() {
                       })()}
                     </div>
                     <p className="hint">
-                      Estimation basée sur l’énergie des segments attribués à chaque profil vocal.
+                      Énergie des segments attribués à chaque profil : elle mêle
+                      temps de parole et distance au micro. Indicateur technique,
+                      pas un jugement sur une personne.
                     </p>
                     <h2>Classement : qui a parlé le plus ?</h2>
                     <Participation data={result.statistics} />
@@ -980,11 +1115,27 @@ export default function App() {
               empty
             )}
             <section className="card">
-              <h2>Historique de cette session serveur</h2>
+              <h2>Historique local</h2>
               <p className="hint">
-                Les 10 dernières analyses, en mémoire seulement. Exportez les
-                résultats avant de fermer le serveur.
+                Les 10 dernières analyses sont conservées sur ce poste (chiffrées
+                pour votre compte Windows) et restaurées au redémarrage.
               </p>
+              {history.length > 0 && (
+                <button
+                  className="link"
+                  disabled={busy}
+                  onClick={() => {
+                    if (window.confirm("Supprimer définitivement tout l'historique ?"))
+                      run(async () => {
+                        await api.deleteAllSessions();
+                        setResult(null);
+                        await refresh();
+                      });
+                  }}
+                >
+                  <Trash2 size={14} /> Tout effacer
+                </button>
+              )}
               {history.map((h) => (
                 <div className="row" key={h.id}>
                   <button
@@ -1027,6 +1178,17 @@ export default function App() {
                   {new Date(result.date).toLocaleString()} ·{" "}
                   {clock(result.duree)}
                 </p>
+                <SessionContextEditor
+                  key={result.id}
+                  result={result}
+                  disabled={busy}
+                  onSave={(context) =>
+                    run(async () => {
+                      setResult(await api.updateContext(result.id, context));
+                      setNotice({ text: "Informations de la séance enregistrées : elles apparaissent dans les rapports." });
+                    })
+                  }
+                />
                 <div className="report-grid">
                   {[
                     ["pdf", "Rapport complet"],
@@ -1063,10 +1225,19 @@ export default function App() {
             <section className="card">
               <h2>Disponibilité réelle des modèles</h2>
               <p>
-                {status?.ready
-                  ? "Tous les modèles ont réussi un test d'inférence."
-                  : "Un ou plusieurs modèles ont échoué ou utilisent un mode de secours."}
+                {status?.warming
+                  ? "Préchauffage en cours…"
+                  : status?.ready
+                    ? "Tous les modèles ont réussi un test d'inférence (chargement et exécution, pas précision)."
+                    : "Un ou plusieurs modèles ont échoué ou utilisent un mode de secours."}
               </p>
+              <button
+                className="btn"
+                disabled={busy || status?.warming}
+                onClick={() => run(() => refresh(true))}
+              >
+                Revérifier les modèles
+              </button>
               {Object.entries(status?.models || {}).map(([name, model]) => (
                 <p key={name}>
                   {name}: {model.ok && !model.degraded ? "OK" : "ERREUR"}
@@ -1079,11 +1250,68 @@ export default function App() {
           </>
         )}
         <footer>
-          VoiceScope AI · Classroom Audio Analytics{" "}
-          <span>Signal numérique · Données locales</span>
+          <span>
+            <ShieldCheck size={15} /> Traitement local : enregistrements,
+            profils et dix dernières analyses restent sur ce poste.
+          </span>
+          <span>VoiceScope AI · Signal numérique (dBFS)</span>
         </footer>
       </main>
     </div>
+  );
+}
+function SessionContext({ options }) {
+  const fields = [
+    ["professeur", "Professeur"],
+    ["classe", "Classe"],
+    ["matiere", "Matière"],
+    ["salle", "Salle"],
+    ["seance", "Séance"],
+  ].filter(([key]) => options?.[key]);
+  if (!fields.length) return null;
+  return (
+    <p className="hint">
+      {fields.map(([key, label]) => `${label} : ${options[key]}`).join(" · ")}
+    </p>
+  );
+}
+const CONTEXT_FIELDS = [
+  ["professeur", "Professeur"],
+  ["classe", "Classe"],
+  ["matiere", "Matière"],
+  ["salle", "Salle"],
+  ["seance", "Séance"],
+];
+function SessionContextEditor({ result, disabled, onSave }) {
+  const [draft, setDraft] = useState(() =>
+    Object.fromEntries(CONTEXT_FIELDS.map(([key]) => [key, result.options?.[key] || ""])),
+  );
+  return (
+    <form
+      className="context-editor"
+      onSubmit={(e) => {
+        e.preventDefault();
+        onSave(draft);
+      }}
+    >
+      <p className="hint">Informations imprimées en tête du rapport. Modifiables après l'analyse.</p>
+      <div className="context-fields">
+        {CONTEXT_FIELDS.map(([key, label]) => (
+          <label key={key}>
+            {label}
+            <input
+              value={draft[key]}
+              maxLength={key === "seance" ? 120 : 80}
+              placeholder={key === "seance" ? "ex. 08:00–12:00" : ""}
+              onChange={(e) => setDraft({ ...draft, [key]: e.target.value })}
+            />
+          </label>
+        ))}
+      </div>
+      <button className="btn ghost" type="submit" disabled={disabled}>
+        Enregistrer les informations
+      </button>
+    </form>
   );
 }
 function AcousticPanels({ a }) {

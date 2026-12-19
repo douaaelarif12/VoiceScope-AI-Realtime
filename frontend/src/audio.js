@@ -48,6 +48,48 @@ export function waveformBars(samples, count = 88) {
   return bars;
 }
 
+export function rms(samples) {
+  if (!samples?.length) return 0;
+  let sum = 0;
+  for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i];
+  return Math.sqrt(sum / samples.length);
+}
+
+/**
+ * Choose where to cut a live block so words are not split in half.
+ * Returns an exclusive chunk index in (start, end]: the quietest chunk among
+ * those ending in the last `searchSeconds`, once at least `minSeconds` of
+ * audio are included. Falls back to `end` (send everything).
+ */
+export function quietSplitIndex(
+  chunks,
+  start,
+  end,
+  sampleRate,
+  minSeconds = 3,
+  searchSeconds = 1.5,
+) {
+  if (!chunks?.length || end <= start || !(sampleRate > 0)) return end;
+  let total = 0;
+  const cumulative = [];
+  for (let i = start; i < end; i++) {
+    total += chunks[i].length;
+    cumulative.push(total);
+  }
+  let best = end;
+  let bestLevel = Infinity;
+  for (let i = start; i < end; i++) {
+    const upTo = cumulative[i - start] / sampleRate;
+    if (upTo < minSeconds || total / sampleRate - upTo > searchSeconds) continue;
+    const level = rms(chunks[i]);
+    if (level < bestLevel) {
+      bestLevel = level;
+      best = i + 1;
+    }
+  }
+  return best;
+}
+
 export function encodeWav(samples, rate = RATE) {
   const buf = new ArrayBuffer(44 + samples.length * 2);
   const v = new DataView(buf);

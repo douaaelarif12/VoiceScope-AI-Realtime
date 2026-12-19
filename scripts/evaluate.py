@@ -39,7 +39,7 @@ def main():
     parser.add_argument("manifest",type=Path)
     parser.add_argument("--profiles",type=Path,default=Path("data/voices.json"))
     parser.add_argument("--model",choices=["tiny","base","small"],default="base")
-    parser.add_argument("--language",default="auto",choices=["fr","en","ar","auto"])
+    parser.add_argument("--language",default="auto",choices=["fr","en","ar","darija","darija_fr","es","auto"])
     parser.add_argument("--output",type=Path,default=Path("evaluation.json"))
     args=parser.parse_args()
     store=ProfileStore(args.profiles);store.load()

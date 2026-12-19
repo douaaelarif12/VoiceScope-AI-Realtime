@@ -1,10 +1,68 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   dominantFrequency,
+  quietSplitIndex,
   samplesToWav16k,
   toWav16k,
   waveformBars,
 } from "./audio.js";
+
+// Capture thread: collects 128-sample render quanta into 4096-sample blocks.
+// Replaces the deprecated ScriptProcessorNode when AudioWorklet is available.
+const WORKLET_SOURCE = `
+class VoiceScopeCapture extends AudioWorkletProcessor {
+  constructor() { super(); this.buffer = new Float32Array(4096); this.size = 0; }
+  process(inputs) {
+    const channel = inputs[0] && inputs[0][0];
+    if (channel) {
+      let offset = 0;
+      while (offset < channel.length) {
+        const count = Math.min(channel.length - offset, this.buffer.length - this.size);
+        this.buffer.set(channel.subarray(offset, offset + count), this.size);
+        this.size += count;
+        offset += count;
+        if (this.size === this.buffer.length) {
+          this.port.postMessage(this.buffer, [this.buffer.buffer]);
+          this.buffer = new Float32Array(4096);
+          this.size = 0;
+        }
+      }
+    }
+    return true;
+  }
+}
+registerProcessor("voicescope-capture", VoiceScopeCapture);
+`;
+
+async function createCaptureNode(ac, source, sink, onChunk) {
+  if (ac.audioWorklet && window.AudioWorkletNode) {
+    const url = URL.createObjectURL(
+      new Blob([WORKLET_SOURCE], { type: "application/javascript" }),
+    );
+    try {
+      await ac.audioWorklet.addModule(url);
+      const node = new AudioWorkletNode(ac, "voicescope-capture", {
+        numberOfInputs: 1,
+        numberOfOutputs: 1,
+        channelCount: 1,
+      });
+      node.port.onmessage = (event) => onChunk(event.data);
+      source.connect(node);
+      node.connect(sink);
+      return node;
+    } catch {
+      // Fall back to ScriptProcessorNode below.
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+  const processor = ac.createScriptProcessor(4096, 1, 1);
+  processor.onaudioprocess = (event) =>
+    onChunk(new Float32Array(event.inputBuffer.getChannelData(0)));
+  source.connect(processor);
+  processor.connect(sink);
+  return processor;
+}
 
 export default function AudioInput({
   value,
@@ -46,6 +104,7 @@ export default function AudioInput({
     clearTimeout(s.limit);
     if (s.processor) {
       s.processor.onaudioprocess = null;
+      if (s.processor.port) s.processor.port.onmessage = null;
       s.processor.disconnect();
     }
     s.ac && s.ac.state !== "closed" && s.ac.close();
@@ -58,13 +117,38 @@ export default function AudioInput({
     setFrequenceHz(null);
     setParoleDetectee(false);
     setMesureDisponible(false);
+    r.current.historique = null;
   }
 
+  // Live: a scrolling history of the microphone level, newest bar on the
+  // right. Scaled to the loudest recent bar (with a floor, so background
+  // noise stays small) so a quiet microphone still moves visibly.
   function dessinerOnde(samples, active) {
     const canvas = onde.current;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
+    const s = r.current;
+    const count = 88;
+    if (!s.historique || s.historique.length !== count) {
+      s.historique = new Float32Array(count);
+      s.historiqueActif = new Uint8Array(count);
+      s.trame = 0;
+    }
+    s.trame = (s.trame || 0) + 1;
+    let niveau = 0;
+    for (const v of samples) niveau += v * v;
+    niveau = Math.sqrt(niveau / Math.max(1, samples.length));
+    // One new bar every 2 frames: about 3 seconds of history on screen.
+    if (s.trame % 2 === 0) {
+      s.historique.copyWithin(0, 1);
+      s.historiqueActif.copyWithin(0, 1);
+      s.historique[count - 1] = niveau;
+      s.historiqueActif[count - 1] = active ? 1 : 0;
+    } else {
+      s.historique[count - 1] = Math.max(s.historique[count - 1], niveau);
+    }
+
     const ratio = Math.min(window.devicePixelRatio || 1, 2);
     const width = Math.round(rect.width);
     const height = Math.round(rect.height);
@@ -76,28 +160,47 @@ export default function AudioInput({
     context.setTransform(ratio, 0, 0, ratio, 0, 0);
     context.clearRect(0, 0, width, height);
 
+    const echelle = Math.max(0.006, ...s.historique);
+    const gap = 2;
+    const barWidth = Math.max(1.5, width / count - gap);
+    const center = height / 2;
+    const maxHeight = height * 0.44;
+    for (let index = 0; index < count; index++) {
+      const amplitude = Math.max(1, Math.min(1, s.historique[index] / echelle) * maxHeight);
+      context.fillStyle = s.historiqueActif[index] ? "#1E3A8A" : "#8FB0EE";
+      const x = index * (barWidth + gap);
+      context.fillRect(x, center - amplitude, barWidth, amplitude * 2);
+    }
+  }
+
+  // After stopping: the envelope of the whole recording, scaled to its
+  // loudest bar so a quiet microphone still shows a readable shape.
+  function dessinerEnregistrement(samples) {
+    const canvas = onde.current;
+    if (!canvas || !samples.length) return;
+    const rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const ratio = Math.min(window.devicePixelRatio || 1, 2);
+    const width = Math.round(rect.width);
+    const height = Math.round(rect.height);
+    canvas.width = Math.round(width * ratio);
+    canvas.height = Math.round(height * ratio);
+    const context = canvas.getContext("2d");
+    context.setTransform(ratio, 0, 0, ratio, 0, 0);
+    context.clearRect(0, 0, width, height);
+
     const bars = waveformBars(samples, 88);
-    const previous = r.current.waveformLevels?.length === bars.length
-      ? r.current.waveformLevels
-      : new Float32Array(bars.length);
-    r.current.waveformLevels = previous;
+    const peak = Math.max(...bars, 1e-6);
     const gap = 2;
     const barWidth = Math.max(1.5, width / bars.length - gap);
     const center = height / 2;
     const maxHeight = height * 0.44;
     const gradient = context.createLinearGradient(0, 0, width, 0);
-    gradient.addColorStop(0, "#ffb21c");
-    gradient.addColorStop(0.28, "#ff3f9f");
-    gradient.addColorStop(0.58, "#aa67ff");
-    gradient.addColorStop(1, "#1be7ff");
+    gradient.addColorStop(0, "#1E3A8A");
+    gradient.addColorStop(1, "#3B6FD8");
     context.fillStyle = gradient;
-    context.shadowBlur = active ? 12 : 0;
-    context.shadowColor = "#b45cff";
-
     for (let index = 0; index < bars.length; index++) {
-      const target = active ? Math.min(1, bars[index] * 9) : 0;
-      previous[index] = previous[index] * (active ? 0.68 : 0.82) + target * (active ? 0.32 : 0.18);
-      const amplitude = Math.max(active ? 2 : 0.6, previous[index] * maxHeight);
+      const amplitude = Math.max(1, (bars[index] / peak) * maxHeight);
       const x = index * (barWidth + gap);
       context.fillRect(x, center - amplitude, barWidth, amplitude * 2);
     }
@@ -107,7 +210,10 @@ export default function AudioInput({
     const s = r.current;
     if (!onLiveChunk || !s.ac || !s.chunks) return;
     const debut = s.liveIndex || 0;
-    const fin = s.chunks.length;
+    // Cut at the quietest moment of the last 1.5 s so words are not split.
+    const fin = force
+      ? s.chunks.length
+      : quietSplitIndex(s.chunks, debut, s.chunks.length, s.ac.sampleRate);
     if (fin <= debut) return;
     const morceaux = s.chunks.slice(debut, fin);
     const taille = morceaux.reduce((total, chunk) => total + chunk.length, 0);
@@ -154,20 +260,18 @@ export default function AudioInput({
       r.current.ac = ac;
       await ac.resume();
       const chunks = [];
-      const processor = ac.createScriptProcessor(4096, 1, 1);
       const an = ac.createAnalyser();
       an.fftSize = 2048;
       an.smoothingTimeConstant = 0.75;
       const source = ac.createMediaStreamSource(stream);
       source.connect(an);
-      source.connect(processor);
       const silence = ac.createGain();
       silence.gain.value = 0;
-      processor.connect(silence);
       silence.connect(ac.destination);
-      processor.onaudioprocess = (event) => {
-        chunks.push(new Float32Array(event.inputBuffer.getChannelData(0)));
-      };
+      const processor = await createCaptureNode(ac, source, silence, (chunk) =>
+        chunks.push(chunk),
+      );
+      r.current.processor = processor;
       const buf = new Float32Array(an.fftSize);
       const spectre = new Float32Array(an.frequencyBinCount);
       const detection = {
@@ -278,6 +382,7 @@ export default function AudioInput({
       offset += chunk.length;
     }
     arreterTout();
+    dessinerEnregistrement(samples);
     setOccupe(true);
     samplesToWav16k(samples, sampleRate)
       .then(onChange)

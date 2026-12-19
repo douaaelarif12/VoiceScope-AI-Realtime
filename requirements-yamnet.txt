@@ -1,5 +1,4 @@
 -r requirements.txt
-# Use Python 3.11/3.12, CPU on native Windows.
-tensorflow>=2.16,<3
-tensorflow-hub>=0.16,<1
-setuptools>=77,<81
+# YAMNet runs through ONNX Runtime: no TensorFlow, no tensorflow-hub, no setuptools pin.
+# The ONNX model (16 MB) is downloaded once from a pinned revision and checked by SHA-256.
+onnxruntime>=1.18,<2

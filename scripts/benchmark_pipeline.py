@@ -62,10 +62,11 @@ def timed(name, call, summarize=lambda value: str(value)):
 
 def model_state(speakers, transcription, sound_classifier):
     return {
-        "resemblyzer_encoder_loaded": speakers._encoder is not None,
+        "speaker_model": speakers.current_model(),
+        "speaker_encoder_loaded": speakers.current_model() in speakers._encoders,
         "whisper_loaded_sizes": list(transcription.loaded_sizes()),
         "whisper_backends": transcription.backend_name(),
-        "yamnet_loaded": sound_classifier._model is not None,
+        "yamnet_loaded": sound_classifier._session is not None,
     }
 
 
@@ -96,7 +97,7 @@ def main():
     timed("profile_templates", lambda: speakers.ProfileStore(Path(tempfile.gettempdir()) / "voicescope-benchmark-unused.json").templates(),
           lambda value: f"{len(value)} profiles")
     timed("speaker_identify_no_profiles_5s",
-          lambda: speakers.identify(samples_5, {}, 0.68, 0.05),
+          lambda: speakers.identify(samples_5, {}),
           lambda value: value["locuteur"])
     timed("speaker_embed_5s",
           lambda: speakers.embed(samples_5),
@@ -127,7 +128,8 @@ def main():
         timed("analysis_pipeline_30s", lambda: run_analysis(decoded, server.store, options),
               lambda value: f'{value["processing_seconds"]:.6f}s reported internally; warnings={value["warnings"]}')
 
-        with TestClient(server.app, raise_server_exceptions=False) as client:
+        server.warm_models = lambda: None  # measure requests, not the background warm-up
+        with TestClient(server.app, base_url="http://localhost", raise_server_exceptions=False) as client:
             timed(
                 "analysis_api_request_30s",
                 lambda: client.post(

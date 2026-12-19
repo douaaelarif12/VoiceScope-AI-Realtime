@@ -5,8 +5,6 @@ import sys
 import time
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-local_app_data=os.getenv("LOCALAPPDATA") or str(Path.home()/"AppData"/"Local")
-os.environ["TFHUB_CACHE_DIR"]=str(Path(local_app_data)/"VoiceScope"/"tfhub-cache")
 from services.acoustics import read_wav
 from services import speakers, transcription, vad, sound_classifier
 
@@ -14,8 +12,9 @@ out=[]
 failed=False
 for file in Path("tmp/audio").glob("*.wav"):
     wav=read_wav(file.read_bytes())
+    speaker_model=speakers.current_model()
     calls=[("silero",lambda:vad.speech_regions(wav)),
-           ("resemblyzer",lambda:{"embedding_dim":len(speakers.embed(wav))}),
+           (speaker_model,lambda:{"embedding_dim":len(speakers.embed(wav)),"model":speaker_model}),
            ("whisper_tiny",lambda:transcription.transcribe(wav,"tiny","en")),
            ("whisper_base",lambda:transcription.transcribe(wav,"base","en")),
            ("whisper_small",lambda:transcription.transcribe(wav,"small","en")),
@@ -37,7 +36,7 @@ for file in Path("tmp/audio").glob("*.wav"):
         if row["ok"]:
             if name=="silero":
                 result={"method":value[1],"regions":len(value[0])}
-            elif name=="resemblyzer":
+            elif name==speaker_model:
                 result=value
             elif name.startswith("whisper_"):
                 result={"segments":len(value[0]),"language":value[1]}

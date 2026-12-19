@@ -6,22 +6,24 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile, Depends
 from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
-from pydantic import ValidationError
+from pydantic import BaseModel, Field, ValidationError
 from schemas import AnalysisOptions, AnalysisResult, Profile
-from services.acoustics import MAX_BYTES, analyse_frequency, read_wav
-from services.speakers import ProfileStore, embed, embed_samples, identify
+from services.acoustics import MAX_BYTES, read_wav
+from services import speakers
+from services.speakers import ProfileStore, embed, embed_samples, identify, check_enrollment
 from services.pipeline import analyse
 from services import sound_classifier, transcription
 from services.body_limit import BodyLimitMiddleware
 from services.privacy import protect, unprotect
-from services.vad import speech_regions
+from services.vad import speech_regions, speech_audio
 import numpy as np
 
 BASE = Path(__file__).resolve().parent
@@ -29,20 +31,30 @@ store = ProfileStore(Path(os.getenv("VOICESCOPE_DATA", str(BASE/"data")))/"voice
 results = OrderedDict()
 result_lock = threading.RLock()
 work_lock = threading.Lock()
+state_lock = threading.Lock()
+storage_warnings = []
+model_state = {"status": "idle", "models": {}, "startup_seconds": None, "checked_at": None}
+
 log = logging.getLogger("voicescope")
 log.setLevel(logging.INFO)
-startup_seconds = None
-warm_latency = {}
+if not log.handlers:
+    # uvicorn only configures its own loggers: without this handler the
+    # MODEL_STARTUP line announced in DEMO.md was never printed.
+    handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter("%(levelname)s: %(name)s %(message)s"))
+    log.addHandler(handler)
+    log.propagate = False
 
 
-def configure_model_cache():
-    local_app_data = os.getenv("LOCALAPPDATA")
-    if not local_app_data:
-        local_app_data = str(Path.home()/"AppData"/"Local")
-    cache = Path(local_app_data)/"VoiceScope"/"tfhub-cache"
-    cache.mkdir(parents=True, exist_ok=True)
-    os.environ["TFHUB_CACHE_DIR"] = str(cache)
-    return cache
+@contextmanager
+def exclusive(message):
+    """One CPU-heavy job at a time: analysis, enrollment, live chunk or model check."""
+    if not work_lock.acquire(blocking=False):
+        raise HTTPException(409, message)
+    try:
+        yield
+    finally:
+        work_lock.release()
 
 
 def _probe_audio(seconds):
@@ -57,109 +69,40 @@ def _probe_audio(seconds):
     return np.asarray(signal, dtype=np.float32)
 
 
-def _timed_stage(name, action, category="STARTUP"):
+def _timed_stage(name, action, category="MODEL_PROBE"):
     started = time.perf_counter()
     try:
         value = action()
         elapsed = time.perf_counter()-started
         detail = value[1] if isinstance(value, tuple) and len(value) > 1 else None
-        state = {"ok":True, "seconds":round(elapsed, 3)}
+        state = {"ok": True, "seconds": round(elapsed, 3)}
         if detail in ("silero", "webrtc"):
             state["method"] = detail
             if detail == "webrtc":
                 state["degraded"] = True
-                state["detail"] = "Silero indisponible; WebRTC VAD de secours utilisé."
-        log.info("%s stage=%s status=ok seconds=%.3f%s",
-                 category, name, elapsed,
-                 f" method={detail}" if detail in ("silero", "webrtc") else "")
+                state["detail"] = "Silero indisponible ; WebRTC VAD de secours utilisé."
+        log.info("%s stage=%s status=ok seconds=%.3f", category, name, elapsed)
         return value, state
     except Exception as exc:
         elapsed = time.perf_counter()-started
-        state = {
-            "ok":False,
-            "seconds":round(elapsed, 3),
-            "error":f"{type(exc).__name__}: {exc}",
-        }
+        state = {"ok": False, "seconds": round(elapsed, 3), "error": f"{type(exc).__name__}: {exc}"}
         log.exception("%s stage=%s status=failed seconds=%.3f", category, name, elapsed)
         return None, state
 
 
 def _speaker_probe(wav):
     vector = embed(wav)
-    if vector.shape != (256,) or not np.isfinite(vector).all():
-        raise RuntimeError("Resemblyzer returned an invalid embedding.")
+    expected = speakers.MODELS[speakers.current_model()]["dim"]
+    if vector.shape != (expected,) or not np.isfinite(vector).all():
+        raise RuntimeError("The speaker model returned an invalid embedding.")
     return vector
 
 
-def _warm_file_analysis(wav):
-    result = analyse(
-        wav, store, AnalysisOptions.model_validate({"modele":"base", "classification":True})
-    )
-    if result["warnings"]:
-        raise RuntimeError("; ".join(result["warnings"]))
-    return result
+def probe_models(category="MODEL_PROBE"):
+    """Load each model and run one inference on a synthetic signal.
 
-
-def warm_models():
-    global startup_seconds, warm_latency
-    started = time.perf_counter()
-    live_audio = _probe_audio(5)
-    file_audio = _probe_audio(30)
-    cold_stages = [
-        ("vad", lambda: speech_regions(live_audio)),
-        ("speaker", lambda: _speaker_probe(live_audio)),
-        ("whisper_tiny", lambda: transcription.transcribe(live_audio, "tiny", "en", live=True)),
-        ("whisper_base", lambda: transcription.transcribe(file_audio, "base", "en")),
-        ("whisper_small", lambda: transcription.transcribe(file_audio, "small", "en")),
-        ("yamnet", lambda: sound_classifier.classify(file_audio)),
-    ]
-    statuses = {}
-    for name, action in cold_stages:
-        _, state = _timed_stage(name, action, "MODEL_LOAD")
-        statuses[name] = state
-
-    scenarios = {
-        "live_5s": [
-            ("vad", lambda: speech_regions(live_audio)),
-            ("speaker_embedding", lambda: _speaker_probe(live_audio)),
-            ("whisper_tiny", lambda: transcription.transcribe(live_audio, "tiny", "en", live=True)),
-        ],
-        "file_30s": [
-            ("acoustics", lambda: analyse_frequency(file_audio)),
-            ("vad", lambda: speech_regions(file_audio)),
-            ("speaker_embedding_3s", lambda: _speaker_probe(file_audio[:48000])),
-            ("whisper_base", lambda: transcription.transcribe(file_audio, "base", "en")),
-            ("whisper_small", lambda: transcription.transcribe(file_audio, "small", "en")),
-            ("yamnet", lambda: sound_classifier.classify(file_audio)),
-            ("full_analysis", lambda: _warm_file_analysis(file_audio)),
-        ],
-    }
-    measured = {}
-    for scenario, stages in scenarios.items():
-        measured[scenario] = {}
-        for name, action in stages:
-            _, state = _timed_stage(f"{scenario}.{name}", action, "WARM")
-            measured[scenario][name] = state
-    warm_latency = measured
-    startup_seconds = round(time.perf_counter()-started, 3)
-    failed = [
-        f"{name}: {state.get('error', state.get('detail', 'unavailable'))}"
-        for name, state in statuses.items()
-        if not state["ok"] or state.get("degraded")
-    ]
-    failed.extend(
-        f"{scenario}.{name}: {state.get('error', state.get('detail', 'unavailable'))}"
-        for scenario, stages in measured.items()
-        for name, state in stages.items()
-        if not state["ok"] or state.get("degraded")
-    )
-    if failed:
-        log.error("DEMO BLOCKED OR DEGRADED: %s", "; ".join(failed))
-    log.info("MODEL_STARTUP seconds=%.3f cache=%s ready=%s",
-             startup_seconds, os.environ.get("TFHUB_CACHE_DIR"), not failed)
-
-
-def probe_models():
+    A successful probe means "the model loads and runs here", not "it is accurate".
+    """
     audio = _probe_audio(5)
     probes = [
         ("vad", lambda: speech_regions(audio)),
@@ -169,80 +112,144 @@ def probe_models():
         ("whisper_small", lambda: transcription.transcribe(audio, "small", "en")),
         ("yamnet", lambda: sound_classifier.classify(audio)),
     ]
+    if transcription.darija_model_available():
+        probes.insert(5, ("whisper_darija", lambda: transcription.transcribe(audio, "small", "darija")))
     statuses = {}
     for name, action in probes:
-        _, state = _timed_stage(name, action, "MODEL_PROBE")
-        statuses[name] = state
+        statuses[name] = _timed_stage(name, action, category)[1]
     return statuses
 
 
 def _models_ready(statuses):
-    return all(state["ok"] and not state.get("degraded", False)
-               for state in statuses.values())
+    return bool(statuses) and all(state["ok"] and not state.get("degraded", False)
+                                  for state in statuses.values())
+
+
+def _record_probe(statuses, started):
+    with state_lock:
+        model_state.update(
+            status="ready" if _models_ready(statuses) else "degraded",
+            models=statuses,
+            startup_seconds=round(time.perf_counter()-started, 3),
+            checked_at=datetime.now(timezone.utc).isoformat(),
+        )
+    failed = [f"{name}: {state.get('error', state.get('detail', 'indisponible'))}"
+              for name, state in statuses.items() if not state["ok"] or state.get("degraded")]
+    if failed:
+        log.error("DEMO BLOCKED OR DEGRADED: %s", "; ".join(failed))
+    log.info("MODEL_STARTUP seconds=%.3f ready=%s", model_state["startup_seconds"], not failed)
+
+
+def warm_models():
+    """Background warm-up: the HTTP server answers immediately while models load."""
+    started = time.perf_counter()
+    with work_lock:
+        with state_lock:
+            model_state["status"] = "warming"
+        statuses = probe_models("MODEL_LOAD")
+        _record_probe(statuses, started)
+
+
+def _quarantine(path, exc):
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    target = path.with_name(f"{path.stem}.illisible-{stamp}{path.suffix}")
+    try:
+        path.replace(target)
+        moved = f" Fichier déplacé vers {target.name}."
+    except OSError:
+        moved = ""
+    message = (f"{path.name} illisible ({type(exc).__name__}) : l'application démarre sans ces données."
+               f"{moved} Cause fréquente : autre compte Windows ou autre PC (chiffrement DPAPI).")
+    storage_warnings.append(message)
+    log.error(message)
+
+
+def load_storage():
+    for loader, path in ((store.load, store.path), (load_results, history_path())):
+        try:
+            loader()
+        except Exception as exc:
+            _quarantine(path, exc)
+
 
 @asynccontextmanager
 async def lifespan(app):
-    cache = configure_model_cache()
-    store.load()
-    load_results()
-    log.info("TFHUB_CACHE_DIR=%s", cache)
-    warm_models()
+    storage_warnings.clear()
+    load_storage()
+    threading.Thread(target=warm_models, name="voicescope-warmup", daemon=True).start()
     yield
 
-app = FastAPI(title="VoiceScope AI",version="2.0.0",lifespan=lifespan)
+
+app = FastAPI(title="VoiceScope AI", version="2.1.0", lifespan=lifespan)
+
+
 def setting_list(name, default):
     return [value.strip() for value in os.getenv(name, ",".join(default)).split(",") if value.strip()]
 
+
 app.add_middleware(
     TrustedHostMiddleware,
-    allowed_hosts=setting_list("VOICESCOPE_ALLOWED_HOSTS", ["localhost","127.0.0.1","testserver"]),
+    allowed_hosts=setting_list("VOICESCOPE_ALLOWED_HOSTS", ["localhost", "127.0.0.1"]),
 )
-app.add_middleware(BodyLimitMiddleware,max_bytes=MAX_BYTES+65536)
+app.add_middleware(BodyLimitMiddleware, max_bytes=MAX_BYTES+65536)
+
 
 @app.middleware("http")
 async def local_security(request, call_next):
     origin = request.headers.get("origin")
     allowed_origins = setting_list(
         "VOICESCOPE_ALLOWED_ORIGINS",
-        ["http://localhost:8000","http://127.0.0.1:8000","http://localhost:5173","http://127.0.0.1:5173"],
+        ["http://localhost:8000", "http://127.0.0.1:8000", "http://localhost:5173", "http://127.0.0.1:5173"],
     )
     if origin and origin not in allowed_origins:
-        return Response("Origine non autorisée",status_code=403)
+        return Response("Origine non autorisée", status_code=403)
     try:
-        length = int(request.headers.get("content-length","0"))
+        length = int(request.headers.get("content-length", "0"))
     except ValueError:
-        return Response("Content-Length invalide",status_code=400)
+        return Response("Content-Length invalide", status_code=400)
     if length > MAX_BYTES+65536:
-        return Response("Téléversement trop volumineux",status_code=413)
+        return Response("Téléversement trop volumineux", status_code=413)
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     if request.url.path.startswith("/api/"):
         response.headers["Cache-Control"] = "no-store"
     return response
 
+
 def read_upload(upload, limit=MAX_BYTES):
     raw = upload.file.read(limit+1)
-    if len(raw)>limit:
-        raise HTTPException(413,"Fichier trop volumineux.")
+    if len(raw) > limit:
+        raise HTTPException(413, "Fichier trop volumineux.")
     return raw
+
 
 def history_path():
     return store.path.parent/"sessions.json"
 
+
 def save_results(updated):
+    """Persist history atomically; raises OSError/TypeError/ValueError on failure."""
     path = history_path()
     temporary = path.with_suffix(".tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        raw = json.dumps(list(updated.values()),ensure_ascii=False).encode("utf-8")
+        raw = json.dumps(list(updated.values()), ensure_ascii=False).encode("utf-8")
         temporary.write_bytes(protect(raw))
-        os.chmod(temporary,0o600)
+        os.chmod(temporary, 0o600)
         temporary.replace(path)
-    except (OSError,TypeError,ValueError) as exc:
-        log.exception("Could not save analysis history")
-        raise HTTPException(503,"Impossible de sauvegarder l'historique local.") from exc
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def commit_results(updated):
+    try:
+        save_results(updated)
+    except (OSError, TypeError, ValueError) as exc:
+        log.exception("Could not save analysis history")
+        raise HTTPException(503, "Impossible de sauvegarder l'historique local.") from exc
+    results.clear()
+    results.update(updated)
+
 
 def load_results():
     path = history_path()
@@ -250,188 +257,235 @@ def load_results():
         with result_lock:
             results.clear()
         return
-    try:
-        stored = json.loads(unprotect(path.read_bytes()).decode("utf-8"))
-        if not isinstance(stored,list) or len(stored)>10:
-            raise ValueError("Format ou taille d'historique invalide.")
-        restored = OrderedDict()
-        for item in stored:
-            result = AnalysisResult.model_validate(item).model_dump()
-            if result["id"] in restored:
-                raise ValueError("Identifiant de séance dupliqué dans l'historique.")
-            restored[result["id"]] = result
-    except Exception as exc:
-        log.exception("Could not load analysis history from %s",path)
-        raise RuntimeError(f"Historique local illisible : {path}") from exc
+    stored = json.loads(unprotect(path.read_bytes()).decode("utf-8"))
+    if not isinstance(stored, list) or len(stored) > 10:
+        raise ValueError("Format ou taille d'historique invalide.")
+    restored = OrderedDict()
+    for item in stored:
+        result = AnalysisResult.model_validate(item).model_dump()
+        if result["id"] in restored:
+            raise ValueError("Identifiant de séance dupliqué dans l'historique.")
+        restored[result["id"]] = result
     with result_lock:
         results.clear()
         results.update(restored)
+
 
 def decode(upload):
     try:
         return read_wav(read_upload(upload))
     except ValueError as exc:
-        raise HTTPException(400,str(exc)) from exc
+        raise HTTPException(400, str(exc)) from exc
 
-def analysis_options(stt: bool=Form(True),modele: str=Form("base"),langue: str=Form("fr"),
-                     fenetre: float=Form(3),seuil: float=Form(.68),ecart: float=Form(.05),
-                     classification: bool=Form(True),sound_threshold: float=Form(.3),
-                     moderate_dbfs: float=Form(-35),high_dbfs: float=Form(-20),alert_seconds: float=Form(3),
-                     professeur: str | None=Form(None),classe: str | None=Form(None),
-                     matiere: str | None=Form(None),salle: str | None=Form(None),
+
+def analysis_options(stt: bool=Form(True), modele: str=Form("base"), langue: str=Form("fr"),
+                     fenetre: float=Form(3), seuil: float | None=Form(None), ecart: float | None=Form(None),
+                     classification: bool=Form(True), sound_threshold: float=Form(.3),
+                     moderate_dbfs: float=Form(-35), high_dbfs: float=Form(-20), alert_seconds: float=Form(3),
+                     professeur: str | None=Form(None), classe: str | None=Form(None),
+                     matiere: str | None=Form(None), salle: str | None=Form(None),
                      seance: str | None=Form(None)):
     try:
         return AnalysisOptions(**locals())
     except ValidationError as exc:
-        raise HTTPException(422,str(exc)) from exc
+        raise HTTPException(422, str(exc)) from exc
+
 
 @app.get("/api/etat")
-def etat():
-    statuses = probe_models()
+def etat(verifier: bool=False):
+    """Cached model status. ``verifier=true`` reruns one inference per model."""
+    if verifier:
+        started = time.perf_counter()
+        with exclusive("Analyse, enregistrement ou préchauffage en cours : réessayer ensuite."):
+            _record_probe(probe_models(), started)
+    with state_lock:
+        snapshot = json.loads(json.dumps(model_state))
+    statuses = snapshot["models"]
     return {
-        "pret":statuses["speaker"]["ok"],
-        "stt_disponible":all(statuses[f"whisper_{size}"]["ok"] for size in ("tiny", "base", "small")),
-        "classification_disponible":statuses["yamnet"]["ok"],
-        "voix":len(store.list()),
-        "mode":"analyse d'enregistrement",
-        "model_status":transcription.backend_name(),
-        "models":statuses,
-        "ready":_models_ready(statuses),
-        "startup_seconds":startup_seconds,
-        "warm_latency":warm_latency,
+        "pret": statuses.get("speaker", {}).get("ok", False),
+        "stt_disponible": bool(statuses) and all(statuses.get(f"whisper_{size}", {}).get("ok") for size in ("tiny", "base", "small")),
+        "classification_disponible": statuses.get("yamnet", {}).get("ok", False),
+        "darija_specialise": transcription.darija_model_available()
+        and statuses.get("whisper_darija", {}).get("ok", True),
+        "voix": len(store.list()),
+        "modele_vocal": speakers.MODELS[speakers.current_model()]["label"],
+        "seuil_calibre": speakers.default_threshold(),
+        "ecart_calibre": speakers.default_margin(),
+        "secondes_profil": speakers.READY_SAMPLES*3,
+        "mode": "analyse d'enregistrement",
+        "model_status": transcription.backend_name(),
+        "models": statuses,
+        "ready": snapshot["status"] == "ready",
+        "warming": snapshot["status"] in ("idle", "warming"),
+        "status": snapshot["status"],
+        "checked_at": snapshot["checked_at"],
+        "startup_seconds": snapshot["startup_seconds"],
+        "storage_warnings": list(storage_warnings),
     }
 
-@app.get("/api/personnes",response_model=list[Profile])
+
+@app.get("/api/personnes", response_model=list[Profile])
 def lister():
     return store.list()
 
-@app.post("/api/personnes")
-def ajouter(nom: str=Form(...),audio: UploadFile=File(...)):
-    nom = nom.strip()
-    if not nom or len(nom)>40:
-        raise HTTPException(400,"Nom requis, 40 caractères maximum.")
-    wav = decode(audio)
-    try:
-        regions, _ = speech_regions(wav)
-        speech = np.concatenate([wav[int(a*16000):int(b*16000)] for a,b in regions]) if regions else np.array([],dtype=np.float32)
-        vectors = embed_samples(speech)
-        store.merge({nom:{"echantillons":[vector.tolist() for vector in vectors]}})
-    except ValueError as exc:
-        raise HTTPException(400,str(exc)) from exc
-    except Exception as exc:
-        log.exception("Enrollment failed")
-        raise HTTPException(503,"Modèle vocal indisponible ; vérifier Resemblyzer, faster-whisper (VAD) et leurs dépendances.") from exc
-    return {"nom":nom,"secondes":len(speech)/16000,"personnes":store.list()}
 
-@app.delete("/api/personnes/{nom}",response_model=list[Profile])
+@app.post("/api/personnes")
+def ajouter(nom: str=Form(...), audio: UploadFile=File(...), consentement: bool=Form(False)):
+    nom = nom.strip()
+    if not nom or len(nom) > 40:
+        raise HTTPException(400, "Nom requis, 40 caractères maximum.")
+    if not consentement:
+        raise HTTPException(400, "Le consentement explicite de la personne est requis pour créer une empreinte vocale.")
+    wav = decode(audio)
+    with exclusive("Une analyse ou le préchauffage des modèles est en cours : réessayer ensuite."):
+        try:
+            regions, _ = speech_regions(wav)
+            speech = speech_audio(wav, regions)
+            if len(speech) < speakers.MIN_ENROLL_SAMPLES:
+                raise speakers.InsufficientSpeech(
+                    f"Seulement {len(speech)/16000:.1f} s de parole détectée : il faut au moins 6 secondes "
+                    "par enregistrement (10 à 15 secondes conseillées).")
+            vectors = embed_samples(speech)
+            check_enrollment(vectors, nom, store.templates(include_incomplete=True))
+            store.merge({nom: {"echantillons": [vector.tolist() for vector in vectors],
+                               "modele": speakers.current_model()}})
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except Exception as exc:
+            log.exception("Enrollment failed")
+            raise HTTPException(503, "Modèle vocal indisponible ; vérifier SpeechBrain/ECAPA, le VAD et leurs dépendances.") from exc
+    return {"nom": nom, "secondes": len(speech)/16000, "personnes": store.list()}
+
+
+@app.delete("/api/personnes/{nom}", response_model=list[Profile])
 def supprimer(nom: str):
-    with store.lock:
-        if nom not in store.voices:
-            raise HTTPException(404,"Profil introuvable.")
-        store.save({n:v for n,v in store.voices.items() if n!=nom})
+    try:
+        store.delete(nom)
+    except KeyError as exc:
+        raise HTTPException(404, "Profil introuvable.") from exc
     return store.list()
+
 
 @app.get("/api/voix/export")
 def exporter():
     with store.lock:
-        return Response(json.dumps(store.voices,ensure_ascii=False),media_type="application/json",
-                        headers={"Content-Disposition":'attachment; filename="voices.json"'})
+        return Response(json.dumps(store.voices, ensure_ascii=False), media_type="application/json",
+                        headers={"Content-Disposition": 'attachment; filename="voices.json"'})
 
-@app.post("/api/voix/import",response_model=list[Profile])
+
+@app.post("/api/voix/import", response_model=list[Profile])
 def importer(fichier: UploadFile=File(...)):
     try:
-        store.merge(json.loads(read_upload(fichier,2*1024*1024).decode("utf-8")))
-    except (ValueError,TypeError,KeyError) as exc:
-        raise HTTPException(400,"Fichier de profils invalide : "+str(exc)) from exc
+        store.merge(json.loads(read_upload(fichier, 2*1024*1024).decode("utf-8")))
+    except (ValueError, TypeError, KeyError) as exc:
+        raise HTTPException(400, "Fichier de profils invalide : "+str(exc)) from exc
     return store.list()
 
-@app.post("/api/analyse",response_model=AnalysisResult)
-def analyser(audio: UploadFile=File(...),options: AnalysisOptions=Depends(analysis_options)):
-    if not work_lock.acquire(blocking=False):
-        raise HTTPException(409,"Une analyse est déjà en cours.")
-    try:
+
+@app.post("/api/analyse", response_model=AnalysisResult)
+def analyser(audio: UploadFile=File(...), options: AnalysisOptions=Depends(analysis_options)):
+    with exclusive("Une analyse ou le préchauffage des modèles est déjà en cours."):
         wav = decode(audio)
-        if len(wav)<8000:
-            raise HTTPException(400,"Enregistrement trop court (0,5 seconde minimum).")
-        result = analyse(wav,store,options)
+        if len(wav) < 8000:
+            raise HTTPException(400, "Enregistrement trop court (0,5 seconde minimum).")
+        result = analyse(wav, store, options)
         result["id"] = str(uuid.uuid4())
         validated = AnalysisResult(**result).model_dump()
         with result_lock:
             updated = OrderedDict(results)
             updated[result["id"]] = validated
-            while len(updated)>10:
+            while len(updated) > 10:
                 updated.popitem(last=False)
-            save_results(updated)
+            try:
+                save_results(updated)
+            except (OSError, TypeError, ValueError):
+                # Never lose a finished analysis because the disk write failed.
+                log.exception("Could not save analysis history")
+                message = "Historique non sauvegardé sur disque : exporter ce résultat avant de fermer l'application."
+                validated["warnings"].append(message)
+                validated["avertissement"] = " ".join(validated["warnings"])
             results.clear()
             results.update(updated)
         return validated
-    finally:
-        work_lock.release()
+
+
+# Live identification also uses the speech of the previous contiguous blocks
+# (up to LIVE_CONTEXT_SECONDS): a 5 s block often holds under 1 s of speech,
+# too little to decide. identify() still checks every 1.5 s sub-window, so a
+# change of speaker inside this context gives "Inconnue", never a wrong name.
+LIVE_CONTEXT_SECONDS = 4.0
+live_context = {"fin": None, "parole": np.zeros(0, dtype=np.float32)}
+
+
+def live_speech_with_context(wav, regions, offset):
+    """Return (this block's speech, previous contiguous speech)."""
+    contiguous = (live_context["fin"] is not None and offset > 0
+                  and abs(offset - live_context["fin"]) < 0.25)
+    previous = live_context["parole"] if contiguous else np.zeros(0, dtype=np.float32)
+    current = speech_audio(wav, regions) if regions else np.zeros(0, dtype=np.float32)
+    live_context["fin"] = offset + len(wav) / 16000
+    live_context["parole"] = np.concatenate([previous, current])[-int(LIVE_CONTEXT_SECONDS * 16000):]
+    return current, previous
+
+
+def identify_live(current, previous, profiles, seuil, ecart):
+    """The block alone first; with the previous speech only if that fails."""
+    identity = identify(current, profiles, seuil, ecart)
+    if identity["locuteur"] == speakers.UNKNOWN and len(previous):
+        widened = identify(np.concatenate([previous, current]), profiles, seuil, ecart)
+        if widened["locuteur"] != speakers.UNKNOWN:
+            widened["raison"] = "décision prise avec les secondes de parole précédentes"
+            return widened
+    return identity
+
 
 @app.post("/api/transcription-live")
 def transcription_live(
     audio: UploadFile=File(...),
-    modele: Literal["tiny","base","small"]=Form("base"),
-    langue: Literal["fr","en","ar","darija","es","auto"]=Form("fr"),
-    offset: float=Form(0,ge=0,le=300),
-    seuil: float=Form(.68,ge=0,le=1),
-    ecart: float=Form(.05,ge=0,le=1),
+    modele: Literal["tiny", "base", "small"]=Form("tiny"),
+    langue: Literal["fr", "en", "ar", "darija", "darija_fr", "es", "auto"]=Form("fr"),
+    offset: float=Form(0, ge=0, le=300),
+    seuil: float | None=Form(None, ge=0, le=1),
+    ecart: float | None=Form(None, ge=0, le=1),
 ):
     wav = decode(audio)
-    if len(wav)<8000:
-        raise HTTPException(400,"Segment direct trop court (0,5 seconde minimum).")
-    try:
-        regions, vad_method = speech_regions(wav)
-        warnings = []
-        if vad_method == "webrtc":
-            warnings.append("Silero VAD indisponible : WebRTC VAD de secours utilisé.")
-        if not regions:
-            response = {
-                "langue":langue if langue != "auto" else None,
-                "speaker":{"locuteur":"Inconnue","raison":"aucune parole détectée","scores":None},
-                "segments":[],
-            }
-            if warnings:
-                response["warnings"] = warnings
-            return response
-        speech = np.concatenate([
-            wav[int(start*16000):int(end*16000)] for start,end in regions
-        ])
+    if len(wav) < 8000:
+        raise HTTPException(400, "Segment direct trop court (0,5 seconde minimum).")
+    with exclusive("Une analyse ou le préchauffage est en cours : bloc direct ignoré."):
         try:
-            identity = identify(
-                speech, store.templates(), seuil, ecart, threshold_tolerance=0
-            )
+            regions, vad_method = speech_regions(wav)
+            warnings = []
+            if vad_method == "webrtc":
+                warnings.append("Silero VAD indisponible : WebRTC VAD de secours utilisé.")
+            current, previous = live_speech_with_context(wav, regions, offset)
+            if not regions:
+                response = {
+                    "langue": langue if langue != "auto" else None,
+                    "speaker": {"locuteur": speakers.UNKNOWN, "raison": "aucune parole détectée", "scores": None},
+                    "segments": [],
+                }
+                if warnings:
+                    response["warnings"] = warnings
+                return response
+            try:
+                # Same rule as the final analysis: no hidden tolerance.
+                identity = identify_live(current, previous, store.templates(), seuil, ecart)
+            except Exception as exc:
+                log.exception("Live speaker identification failed")
+                identity = {"locuteur": speakers.UNKNOWN, "raison": "identification vocale indisponible", "scores": None}
+                warnings.append(f"Identification vocale indisponible : {type(exc).__name__}.")
+            segments, detected = transcription.transcribe(wav, modele, langue, regions=regions, live=True)
         except Exception as exc:
-            log.exception("Live speaker identification failed")
-            identity = {
-                "locuteur":"Inconnu",
-                "raison":"identification vocale indisponible",
-                "scores":None,
-            }
-            warnings.append(f"Identification vocale indisponible : {type(exc).__name__}.")
-        if identity["locuteur"] == "Inconnu":
-            identity["locuteur"] = "Inconnue"
-        segments, detected = transcription.transcribe(
-            wav, modele, langue, regions=regions, live=True
-        )
-    except Exception as exc:
-        log.exception("Live transcription failed")
-        raise HTTPException(
-            503,
-            "Transcription directe indisponible ; vérifier le moteur Whisper et le modèle sélectionné.",
-        ) from exc
+            log.exception("Live transcription failed")
+            raise HTTPException(
+                503, "Transcription directe indisponible ; vérifier le moteur Whisper et le modèle sélectionné.",
+            ) from exc
     response = {
-        "langue":detected,
-        "speaker":identity,
-        "segments":[
-            {
-                **segment,
-                "debut":segment["debut"]+offset,
-                "fin":segment["fin"]+offset,
-                "locuteur":identity["locuteur"],
-                "raison":identity["raison"],
-                "scores":identity["scores"],
-            }
+        "langue": detected,
+        "speaker": identity,
+        "segments": [
+            {**segment, "debut": segment["debut"]+offset, "fin": segment["fin"]+offset,
+             "locuteur": identity["locuteur"], "raison": identity["raison"], "scores": identity["scores"]}
             for segment in segments
         ],
     }
@@ -439,20 +493,54 @@ def transcription_live(
         response["warnings"] = warnings
     return response
 
+
 @app.get("/api/sessions")
 def sessions():
     with result_lock:
-        return [{"id":r["id"],"date":r["date"],"duree":r["duree"]} for r in reversed(results.values())]
+        return [{"id": r["id"], "date": r["date"], "duree": r["duree"]} for r in reversed(results.values())]
+
+
+@app.delete("/api/sessions")
+def delete_all_sessions():
+    with result_lock:
+        commit_results(OrderedDict())
+    return {"deleted": True}
+
 
 def get_result(key):
     with result_lock:
         if key not in results:
-            raise HTTPException(404,"Séance expirée ou introuvable (historique en mémoire).")
+            raise HTTPException(404, "Séance introuvable (supprimée ou sortie des dix dernières analyses).")
         return results[key]
 
-@app.get("/api/sessions/{key}",response_model=AnalysisResult)
+
+@app.get("/api/sessions/{key}", response_model=AnalysisResult)
 def session(key: str):
     return get_result(key)
+
+
+class SessionContextUpdate(BaseModel):
+    professeur: str | None = Field(None, max_length=80)
+    classe: str | None = Field(None, max_length=80)
+    matiere: str | None = Field(None, max_length=80)
+    salle: str | None = Field(None, max_length=80)
+    seance: str | None = Field(None, max_length=120)
+
+
+@app.patch("/api/sessions/{key}/contexte", response_model=AnalysisResult)
+def update_session_context(key: str, body: SessionContextUpdate):
+    """Edit the class details of a saved analysis (used in reports)."""
+    with result_lock:
+        current = get_result(key)
+        updated_result = json.loads(json.dumps(current))
+        for field, value in body.model_dump().items():
+            updated_result["options"][field] = (value or "").strip() or None
+        validated = AnalysisResult(**updated_result).model_dump()
+        updated = OrderedDict(results)
+        updated[key] = validated
+        commit_results(updated)
+        return validated
+
 
 @app.delete("/api/sessions/{key}")
 def delete_session(key: str):
@@ -460,20 +548,20 @@ def delete_session(key: str):
         get_result(key)
         updated = OrderedDict(results)
         del updated[key]
-        save_results(updated)
-        results.clear()
-        results.update(updated)
-    return {"deleted":True}
+        commit_results(updated)
+    return {"deleted": True}
+
 
 @app.get("/api/sessions/{key}/export/{format}")
-def export_result(key: str,format: Literal["json","csv","txt","pdf"]):
+def export_result(key: str, format: Literal["json", "csv", "txt", "pdf"]):
     from services.reports import export
     try:
-        content, mime = export(get_result(key),format)
+        content, mime = export(get_result(key), format)
     except ImportError as exc:
-        raise HTTPException(503,"Dépendances PDF manquantes.") from exc
-    return Response(content,media_type=mime,headers={"Content-Disposition":f'attachment; filename="voicescope-{key}.{format}"'})
+        raise HTTPException(503, "Dépendances PDF manquantes.") from exc
+    return Response(content, media_type=mime, headers={"Content-Disposition": f'attachment; filename="voicescope-{key}.{format}"'})
+
 
 DIST = BASE/"frontend"/"dist"
 if DIST.exists():
-    app.mount("/",StaticFiles(directory=DIST,html=True),name="ui")
+    app.mount("/", StaticFiles(directory=DIST, html=True), name="ui")

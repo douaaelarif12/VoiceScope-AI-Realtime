@@ -10,13 +10,18 @@ async function lire(r) {
 }
 const upload = (url, fields) => {
   const body = new FormData();
-  Object.entries(fields).forEach(([key, value]) => body.append(key, value));
+  // null/undefined = let the server use its calibrated default.
+  Object.entries(fields).forEach(([key, value]) => {
+    if (value !== null && value !== undefined) body.append(key, value);
+  });
   return fetch(url, { method: "POST", body }).then(lire);
 };
 export const api = {
-  etat: () => fetch("/api/etat").then(lire),
+  etat: (verifier = false) =>
+    fetch(verifier ? "/api/etat?verifier=true" : "/api/etat").then(lire),
   personnes: () => fetch("/api/personnes").then(lire),
-  ajouter: (nom, audio) => upload("/api/personnes", { nom, audio }),
+  ajouter: (nom, audio, consentement) =>
+    upload("/api/personnes", { nom, audio, consentement: String(!!consentement) }),
   supprimer: (nom) =>
     fetch(`/api/personnes/${encodeURIComponent(nom)}`, {
       method: "DELETE",
@@ -36,8 +41,16 @@ export const api = {
     }),
   sessions: () => fetch("/api/sessions").then(lire),
   session: (id) => fetch(`/api/sessions/${id}`).then(lire),
+  deleteAllSessions: () =>
+    fetch("/api/sessions", { method: "DELETE" }).then(lire),
   deleteSession: (id) =>
     fetch(`/api/sessions/${id}`, { method: "DELETE" }).then(lire),
+  updateContext: (id, context) =>
+    fetch(`/api/sessions/${id}/contexte`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(context),
+    }).then(lire),
   download: async (id, format) => {
     const r = await fetch(`/api/sessions/${id}/export/${format}`);
     if (!r.ok) return lire(r);

@@ -4,10 +4,12 @@ from pydantic import BaseModel, Field, model_validator
 class AnalysisOptions(BaseModel):
     stt: bool = True
     modele: Literal["tiny","base","small"] = "base"
-    langue: Literal["fr","en","ar","darija","es","auto"] = "fr"
+    langue: Literal["fr","en","ar","darija","darija_fr","es","auto"] = "fr"
     fenetre: float = Field(3., ge=1, le=10)
-    seuil: float = Field(.68,ge=0,le=1)
-    ecart: float = Field(.05,ge=0,le=1)
+    # None = calibrated value of the active speaker model (services/speakers.py)
+    seuil: float | None = Field(None,ge=0,le=1)
+    ecart: float | None = Field(None,ge=0,le=1)
+    modele_vocal: str | None = None
     classification: bool = True
     sound_threshold: float = Field(.3,ge=0,le=1)
     moderate_dbfs: float = Field(-35,ge=-120,le=0)
@@ -29,6 +31,10 @@ class Profile(BaseModel):
     nom: str
     echantillons: int
     ajoute: str | None = None
+    modele: str = "resemblyzer"
+    compatible: bool = True
+    pret: bool = True
+    secondes_manquantes: float = 0
 
 class Segment(BaseModel):
     debut: float
