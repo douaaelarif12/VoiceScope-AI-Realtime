@@ -2,6 +2,20 @@
 
 Plateforme locale d’analyse d’enregistrements de classe, construite à partir du projet FastAPI + React/Vite fourni. Aucun résultat de démonstration n’est injecté dans l’application. Les mesures, graphiques et exports proviennent du même résultat serveur.
 
+## Démonstration
+
+[![Voir la vidéo de démonstration](docs/demo/apercu-video.png)](docs/demo/demo-voicescope.mp4)
+
+**[Voir la vidéo (3 min 15, commentée en français)](docs/demo/demo-voicescope.mp4)**. Les voix de la séance sont des voix de synthèse, le micro est simulé et l’attente de l’analyse est accélérée.
+
+| Accueil | Comparaison des séances |
+|---|---|
+| ![Page d’accueil](docs/demo/accueil.png) | ![Choix des séances à comparer](docs/demo/comparaison.png) |
+| **Choix de la langue** | **Choix du modèle de transcription** |
+| ![Liste des langues](docs/demo/parametres-langues.png) | ![Liste des modèles Whisper](docs/demo/parametres-modele.png) |
+
+![Tous les paramètres d’analyse](docs/demo/parametres.png)
+
 ## Installation Windows
 
 Utiliser **Python 3.12 64 bits** (3.11 possible, non vérifié ici) et Node.js **22.12+**. Python 3.14 n’est pas la cible de cette configuration ML. PowerShell, depuis `VoiceScope-main` :
