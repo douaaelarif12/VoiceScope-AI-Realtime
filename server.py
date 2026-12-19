@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile, Depends
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile, Depends
 from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -19,6 +19,7 @@ from schemas import AnalysisOptions, AnalysisResult, Profile
 from services.acoustics import MAX_BYTES, read_wav
 from services import speakers
 from services.speakers import ProfileStore, embed, embed_samples, identify, check_enrollment
+from services.comparison import compare, session_names
 from services.pipeline import analyse
 from services import sound_classifier, transcription
 from services.body_limit import BodyLimitMiddleware
@@ -447,7 +448,9 @@ def transcription_live(
     offset: float=Form(0, ge=0, le=300),
     seuil: float | None=Form(None, ge=0, le=1),
     ecart: float | None=Form(None, ge=0, le=1),
+    provisoire: bool=Form(False),
 ):
+    """Text of a live phrase. A draft (``provisoire``) skips speaker identification."""
     wav = decode(audio)
     if len(wav) < 8000:
         raise HTTPException(400, "Segment direct trop court (0,5 seconde minimum).")
@@ -457,6 +460,10 @@ def transcription_live(
             warnings = []
             if vad_method == "webrtc":
                 warnings.append("Silero VAD indisponible : WebRTC VAD de secours utilisé.")
+            if provisoire:
+                rows, detected = transcription.transcribe(wav, modele, langue, regions=regions, live=True) if regions else ([], None)
+                return {"langue": detected, "speaker": None,
+                        "segments": [{"debut": s["debut"]+offset, "fin": s["fin"]+offset, "texte": s["texte"]} for s in rows]}
             current, previous = live_speech_with_context(wav, regions, offset)
             if not regions:
                 response = {
@@ -497,7 +504,9 @@ def transcription_live(
 @app.get("/api/sessions")
 def sessions():
     with result_lock:
-        return [{"id": r["id"], "date": r["date"], "duree": r["duree"]} for r in reversed(results.values())]
+        names = session_names(results.values())
+        return [{"id": r["id"], "date": r["date"], "duree": r["duree"], "nom": names[r["id"]],
+                 "personnes": [s["nom"] for s in r["statistics"]]} for r in reversed(results.values())]
 
 
 @app.delete("/api/sessions")
@@ -560,6 +569,29 @@ def export_result(key: str, format: Literal["json", "csv", "txt", "pdf"]):
     except ImportError as exc:
         raise HTTPException(503, "Dépendances PDF manquantes.") from exc
     return Response(content, media_type=mime, headers={"Content-Disposition": f'attachment; filename="voicescope-{key}.{format}"'})
+
+
+def selected_results(ids):
+    unique = list(dict.fromkeys(ids))
+    if len(unique) < 2:
+        raise HTTPException(422, "Choisissez au moins deux séances différentes.")
+    return [get_result(key) for key in unique]
+
+
+@app.get("/api/comparaison")
+def compare_sessions(ids: list[str]=Query(..., max_length=10)):
+    return compare(selected_results(ids))
+
+
+@app.get("/api/comparaison/pdf")
+def compare_sessions_pdf(ids: list[str]=Query(..., max_length=10)):
+    try:
+        from services.pdf_report import comparison_pdf
+        content = comparison_pdf(selected_results(ids))
+    except ImportError as exc:
+        raise HTTPException(503, "Dépendances PDF manquantes.") from exc
+    return Response(content, media_type="application/pdf",
+                    headers={"Content-Disposition": 'attachment; filename="voicescope-comparaison.pdf"'})
 
 
 DIST = BASE/"frontend"/"dist"

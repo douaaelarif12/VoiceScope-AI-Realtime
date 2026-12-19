@@ -98,6 +98,17 @@ def test_live_transcription_returns_registered_speaker(client,monkeypatch):
     assert data['segments'][0]['locuteur']=='Douaa'
     assert data['segments'][0]['scores']=={'Douaa':pytest.approx(.83)}
 
+def test_live_draft_skips_identification_and_keeps_context(client,monkeypatch):
+    monkeypatch.setattr(server,"speech_regions",lambda wav: ([(0.,1.)],"mock"))
+    def forbidden(*a,**k): raise AssertionError("a draft must not identify the speaker")
+    monkeypatch.setattr(server,"identify",forbidden)
+    monkeypatch.setattr(server.transcription,"transcribe",lambda *a,**k: ([{"debut":0.,"fin":1.,"texte":"Bonj"}],"fr"))
+    before=dict(server.live_context)
+    r=client.post('/api/transcription-live',files={'audio':('l.wav',wav_bytes(np.ones(16000)*.1))},data={'offset':'3','provisoire':'true'})
+    assert r.status_code==200,r.text
+    assert r.json()=={'langue':'fr','speaker':None,'segments':[{'debut':3.,'fin':4.,'texte':'Bonj'}]}
+    assert server.live_context==before
+
 def test_security_and_schema(client):
     assert client.get('/api/etat',headers={'origin':'https://evil.example'}).status_code==403
     assert client.get('/api/etat',headers={'host':'evil.example'}).status_code==400

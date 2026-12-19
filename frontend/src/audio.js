@@ -90,6 +90,34 @@ export function quietSplitIndex(
   return best;
 }
 
+/**
+ * Live phrase held in chunks[start..end). `cut` is the index where it ends:
+ * the first short pause after some speech, or a quiet moment when it gets too
+ * long. null = still being spoken. Using the first pause keeps two people in
+ * separate phrases even when recognition is late.
+ */
+export function livePhrase(chunks, start, end, sampleRate, { pause = 0.4, minimum = 0.9, maximum = 7 } = {}) {
+  let total = 0;
+  let loudest = 0;
+  let quietFor = 0;
+  let spoken = false;
+  for (let i = start; i < end && sampleRate > 0; i++) {
+    const level = rms(chunks[i]);
+    const seconds = chunks[i].length / sampleRate;
+    total += seconds;
+    loudest = Math.max(loudest, level);
+    spoken = spoken || level > 0.01;
+    // Quiet = well below the loudest moment of this phrase.
+    quietFor = level < Math.max(0.006, loudest * 0.12) ? quietFor + seconds : 0;
+    if (!spoken && total >= 1) return { cut: i + 1, spoken, seconds: total };
+    if (spoken && quietFor >= pause && total >= minimum) return { cut: i + 1, spoken, seconds: total };
+    if (spoken && total >= maximum) {
+      return { cut: quietSplitIndex(chunks, start, i + 1, sampleRate, 3, 2), spoken, seconds: total };
+    }
+  }
+  return { cut: null, spoken, seconds: total };
+}
+
 export function encodeWav(samples, rate = RATE) {
   const buf = new ArrayBuffer(44 + samples.length * 2);
   const v = new DataView(buf);

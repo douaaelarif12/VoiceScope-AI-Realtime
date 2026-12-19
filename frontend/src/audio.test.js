@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   dominantFrequency,
   encodeWav,
+  livePhrase,
   quietSplitIndex,
   rms,
   waveformBars,
@@ -60,5 +61,24 @@ describe("quietSplitIndex", () => {
   it("falls back to sending everything", () => {
     expect(quietSplitIndex([], 0, 0, 1000)).toBe(0);
     expect(quietSplitIndex([chunk(0.1)], 0, 1, 0)).toBe(1);
+  });
+});
+
+describe("livePhrase", () => {
+  // 100 samples per chunk at 1000 Hz = 0.1 s per chunk.
+  const make = (...parts) =>
+    parts.flatMap(([count, level]) => Array.from({ length: count }, () => new Float32Array(100).fill(level)));
+  const state = (chunks) => livePhrase(chunks, 0, chunks.length, 1000);
+  it("waits while the person is speaking", () => {
+    expect(state(make([20, 0.2]))).toMatchObject({ spoken: true, cut: null });
+  });
+  it("ends at the first pause, even when a second person already speaks", () => {
+    expect(state(make([20, 0.2], [5, 0.001], [20, 0.3], [6, 0.001])).cut).toBe(24);
+  });
+  it("cuts a long phrase without any pause", () => {
+    expect(state(make([50, 0.2], [1, 0.05], [30, 0.2]))).toMatchObject({ spoken: true, cut: 70 - 19 });
+  });
+  it("reports silence as not spoken", () => {
+    expect(state(make([21, 0.001]))).toMatchObject({ spoken: false });
   });
 });

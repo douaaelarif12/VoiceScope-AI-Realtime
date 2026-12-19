@@ -58,10 +58,6 @@ def get_encoder(model=None):
                     from huggingface_hub import snapshot_download
                     snapshot_download(ECAPA_SOURCE, revision=ECAPA_REVISION, local_dir=str(local),
                                       allow_patterns=["hyperparams.yaml", "*.ckpt"])
-                import torch
-                # ECAPA produces tiny (denormal) floats on CPU: flushing them to
-                # zero makes inference about 3x faster with identical results.
-                torch.set_flush_denormal(True)
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore")
                     _encoders[model] = EncoderClassifier.from_hparams(
@@ -89,6 +85,14 @@ def _check_speech(wav):
     return wav
 
 
+def _fast_cpu():
+    """ECAPA produces tiny (denormal) floats on CPU: flushing them to zero makes
+    inference about 3x faster with identical results. The setting belongs to the
+    current thread and web requests run in many threads: set it at every use."""
+    import torch
+    torch.set_flush_denormal(True)
+
+
 def embed(wav, model=None):
     model = model or current_model()
     with MODEL_LOCK:
@@ -99,6 +103,7 @@ def embed(wav, model=None):
             return _normalise(get_encoder(model).embed_utterance(speech))
         import torch
         wav = _check_speech(wav)
+        _fast_cpu()
         with torch.inference_mode():
             vector = get_encoder(model).encode_batch(torch.from_numpy(wav).unsqueeze(0))
         return _normalise(vector.numpy())
@@ -116,6 +121,7 @@ def embed_batch(clips, model=None, batch_size=32):
         by_length.setdefault(len(clip), []).append(index)
     with MODEL_LOCK, torch.inference_mode():
         encoder = get_encoder(model)
+        _fast_cpu()
         for indexes in by_length.values():
             for start in range(0, len(indexes), batch_size):
                 part = indexes[start:start+batch_size]

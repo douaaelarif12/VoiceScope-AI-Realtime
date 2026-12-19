@@ -276,12 +276,14 @@ main {
   background: var(--primary-hover);
   border-color: var(--primary-hover);
 }
-.btn.rec {
+.btn.rec,
+.btn.rec:hover:not(:disabled) {
   background: var(--primary);
   border-color: var(--primary);
   color: #fff;
 }
-.btn.stop {
+.btn.stop,
+.btn.stop:hover:not(:disabled) {
   background: var(--ink);
   border-color: var(--ink);
   color: #fff;
@@ -828,20 +830,15 @@ input[type="range"] {
 }
 .live-waveform {
   position: relative;
-  height: 96px;
+  height: 190px;
   border-radius: 10px;
-  background: var(--paper-low);
+  background: var(--card);
   overflow: hidden;
 }
 .live-waveform canvas {
   width: 100%;
   height: 100%;
   display: block;
-  opacity: 0.7;
-  transition: opacity var(--enter);
-}
-.live-waveform.speaking canvas {
-  opacity: 1;
 }
 .live-waveform > span {
   position: absolute;
@@ -919,6 +916,10 @@ input[type="range"] {
 .live-speaker.unknown strong,
 .unknown-speaker {
   color: var(--faint);
+}
+.live-lines {
+  max-height: 230px;
+  overflow-y: auto;
 }
 .live-transcript-line {
   display: grid;
@@ -1290,3 +1291,105 @@ footer span {
 .context-editor { margin: 12px 0 18px; }
 .context-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px 14px; margin: 8px 0 12px; }
 .context-fields label { display: grid; gap: 4px; font-size: 13px; color: var(--muted, #57534E); }
+
+/* Comparison of sessions */
+.compare-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 10px;
+  margin: 14px 0 18px;
+}
+.compare-list label {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+.compare-list label.chosen {
+  border-color: var(--primary);
+  background: var(--paper);
+}
+.compare-list small {
+  display: block;
+  margin-top: 3px;
+  color: var(--muted);
+}
+.compare-facts {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  line-height: 1.8;
+}
+.compare-key {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 8px;
+  border-radius: 3px;
+}
+.compare-person {
+  display: grid;
+  grid-template-columns: 130px 1fr;
+  gap: 14px;
+  align-items: center;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line-soft);
+}
+.compare-person > strong {
+  overflow-wrap: anywhere;
+}
+.compare-bar {
+  display: grid;
+  grid-template-columns: 28px 1fr 130px;
+  gap: 10px;
+  align-items: center;
+  padding: 3px 0;
+  font-size: 13px;
+}
+.compare-bar > span {
+  height: 12px;
+  border-radius: 4px;
+  background: var(--paper-low);
+  overflow: hidden;
+}
+.compare-bar > span > i {
+  display: block;
+  height: 100%;
+  border-radius: 4px;
+}
+@media (max-width: 560px) {
+  .compare-person {
+    grid-template-columns: 1fr;
+    gap: 4px;
+  }
+  .compare-bar {
+    grid-template-columns: 24px 1fr 105px;
+  }
+}
+
+/* Coloured wave of a recording, and live draft text */
+.wave-player {
+  display: grid;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+}
+.wave-player canvas {
+  width: 100%;
+  height: 200px;
+  display: block;
+  border-radius: 10px;
+  background: var(--card);
+  cursor: pointer;
+}
+.wave-player audio {
+  width: 100%;
+}
+.live-draft {
+  margin: 0;
+  padding: 10px 0 10px 76px;
+  color: var(--faint);
+  font-style: italic;
+}

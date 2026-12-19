@@ -12,10 +12,13 @@ import {
   Trash2,
   ShieldCheck,
   ArrowUpRight,
+  GitCompareArrows,
 } from "lucide-react";
 import AudioInput from "./AudioInput.jsx";
 import SessionScore from "./SessionScore.jsx";
+import Comparison from "./Comparison.jsx";
 import { api } from "./api.js";
+import soundNames from "../../services/assets/sons_fr.json";
 
 const visual = (name) => {
   const View = lazy(() =>
@@ -38,10 +41,23 @@ const navigation = [
   ["Audio Analysis", AudioLines],
   ["Transcription", MessageSquare],
   ["Analytics", ChartNoAxesCombined],
+  ["Comparison", GitCompareArrows],
   ["Reports", FileDown],
   ["Schedule", CalendarDays],
   ["Settings", Settings],
 ];
+// Page keys stay stable; only the displayed names are French.
+const PAGE_LABELS = {
+  Overview: "Accueil",
+  "Voice Profiles": "Profils vocaux",
+  "Audio Analysis": "Analyse audio",
+  Transcription: "Transcription",
+  Analytics: "Statistiques",
+  Comparison: "Comparaison",
+  Reports: "Rapports",
+  Schedule: "Emploi du temps",
+  Settings: "Paramètres",
+};
 const defaults = {
   stt: true,
   modele: "base",
@@ -72,13 +88,14 @@ const DIALECT = new Set(["darija", "darija_fr"]);
 const colors = ["#1C1917", "#C2410C", "#0F766E", "#1E3A8A", "#B45309", "#7C3AED", "#BE185D", "#4D7C0F"];
 const pageMeta = {
   Overview: ["Console d'observation", "Synthèse acoustique et participation", "Suivi du niveau sonore, des fréquences dominantes et des prises de parole en salle de classe."],
-  "Voice Profiles": ["Empreintes ECAPA-TDNN", "Voice Profiles", "Empreintes vocales de référence pour l'identification des locuteurs, sans limite de nombre."],
-  "Audio Analysis": ["Studio de capture · 16 kHz", "Audio Analysis", "Enregistrez une séance en direct ou importez un fichier audio pour lancer la transcription et l'identification des locuteurs."],
+  "Voice Profiles": ["Empreintes ECAPA-TDNN", "Profils vocaux", "Empreintes vocales de référence pour l'identification des locuteurs, sans limite de nombre."],
+  "Audio Analysis": ["Studio de capture · 16 kHz", "Analyse audio", "Enregistrez une séance en direct ou importez un fichier audio pour lancer la transcription et l'identification des locuteurs."],
   Transcription: ["Whisper + ECAPA", "Transcription", "Dialogue horodaté par locuteur, avec scores de similarité et raison de chaque « Inconnue »."],
-  Analytics: ["Participation et sons", "Analytics", "Temps de parole, énergie vocale, catégories sonores et historique local des analyses."],
-  Reports: ["Exports", "Reports", "Téléchargez le rapport de la séance en PDF, TXT, CSV ou JSON."],
-  Schedule: ["Emploi du temps", "Schedule", "Séances de cours enregistrées dans ce navigateur, pour rattacher une analyse à un cours."],
-  Settings: ["Paramètres d'analyse", "Settings", "Modèles, langue, règles d'identification vocale et seuils acoustiques."],
+  Analytics: ["Participation et sons", "Statistiques", "Temps de parole, énergie vocale, catégories sonores et historique local des analyses."],
+  Comparison: ["Évolution", "Comparaison", "Mettez plusieurs séances côte à côte : qui parle, combien de temps, et ce qui change."],
+  Reports: ["Exports", "Rapports", "Téléchargez le rapport de la séance en PDF, TXT, CSV ou JSON."],
+  Schedule: ["Organisation", "Emploi du temps", "Séances de cours enregistrées dans ce navigateur, pour rattacher une analyse à un cours."],
+  Settings: ["Paramètres d'analyse", "Paramètres", "Modèles, langue, règles d'identification vocale et seuils acoustiques."],
 };
 
 export default function App() {
@@ -95,6 +112,9 @@ export default function App() {
     [history, setHistory] = useState([]),
     [selected, setSelected] = useState(0);
   const activeRuns = useRef(0);
+  const [liveDraft, setLiveDraft] = useState("");
+  const liveLines = useRef(null);
+  const liveSession = useRef(null);
   const [liveTranscript, setLiveTranscript] = useState([]),
     [liveLanguage, setLiveLanguage] = useState(null),
     [liveSpeaker, setLiveSpeaker] = useState("En attente"),
@@ -166,6 +186,8 @@ export default function App() {
   };
   const analyse = () =>
     run(async () => {
+      // The last live phrase may still be running: the server does one job at a time.
+      await liveSession.current;
       const context = schedule.find((s) => s.id === selectedSchedule);
       const r = await api.analyser(audio, {
         ...options,
@@ -206,10 +228,19 @@ export default function App() {
         text: "Échantillon synthétique chargé. Il vérifie le flux, pas la qualité d’identification réelle.",
       });
     });
-  const transcribeLive = async (blob, { offset }) => {
+  useEffect(() => {
+    // Keep the newest words in view.
+    if (liveLines.current) liveLines.current.scrollTop = liveLines.current.scrollHeight;
+  }, [liveTranscript, liveDraft]);
+  const transcribeLive = async (blob, { offset, provisoire, rapide }) => {
+    if (provisoire) {
+      const data = await api.transcrireDirect(blob, options, offset, { provisoire });
+      setLiveDraft(data.segments.map((s) => s.texte).join(" "));
+      return;
+    }
     setLiveBusy(true);
     try {
-      const data = await api.transcrireDirect(blob, options, offset);
+      const data = await api.transcrireDirect(blob, options, offset, { rapide });
       setLiveLanguage(data.langue || options.langue);
       if (data.warnings?.length) {
         setNotice({ error: true, text: data.warnings.join(" ") });
@@ -220,6 +251,7 @@ export default function App() {
         setLiveTranscript((current) => [...current, ...data.segments]);
       }
     } finally {
+      setLiveDraft("");
       setLiveBusy(false);
     }
   };
@@ -442,7 +474,7 @@ export default function App() {
               onClick={() => setPage(label)}
             >
               <Icon size={16} />
-              {label}
+              {PAGE_LABELS[label]}
             </button>
           ))}
         </nav>
@@ -571,7 +603,7 @@ export default function App() {
             <div className="section-title">
               <div>
                 <h2>Donnez un nom à chaque voix</h2>
-                <p>Trois personnes, plusieurs échantillons par profil.</p>
+                <p>Autant de personnes que nécessaire, plusieurs échantillons par profil.</p>
               </div>
             </div>
             <div className="profile-grid">
@@ -736,29 +768,32 @@ export default function App() {
                 value={audio}
                 onChange={setAudio}
                 onRecordingStart={() => {
+                  setLiveDraft("");
                   setLiveTranscript([]);
                   setLiveLanguage(null);
                   setLiveSpeaker("En attente");
                 }}
                 onLiveChunk={options.stt ? transcribeLive : null}
+                liveSession={liveSession}
               />
               <section className="live-transcript" aria-live="polite">
                 <div className="section-title">
                   <h3>Transcription directe</h3>
                   <div className="live-transcript-status">
                     <span className={`live-speaker ${liveSpeaker === "Inconnue" ? "unknown" : ""}`}>
-                      Locuteur : <strong>{liveBusy ? "Analyse…" : liveSpeaker}</strong>
+                      Locuteur : <strong>{liveSpeaker}</strong>
                     </span>
-                    <span className={`pill ${liveBusy ? "processing" : ""}`}>
-                      {liveBusy ? "Transcription…" : liveLanguage || "En attente"}
+                    <span className={`pill ${liveDraft || liveBusy ? "processing" : ""}`}>
+                      {liveDraft || liveBusy ? "En direct" : liveLanguage || "En attente"}
                     </span>
                   </div>
                 </div>
-                {!liveTranscript.length ? (
+                <div className="live-lines" ref={liveLines}>
+                {!liveTranscript.length && !liveDraft ? (
                   <p className="hint">
-                    Le texte apparaîtra ici pendant que vous parlez, par blocs
-                    d’environ cinq secondes. Le direct utilise Whisper tiny ;
-                    l’analyse finale utilise le modèle choisi dans Settings.
+                    Le texte apparaît ici pendant que vous parlez, d’abord en
+                    brouillon. Après une courte pause, la phrase est confirmée
+                    avec le nom de la personne.
                   </p>
                 ) : (
                   liveTranscript.map((segment, index) => (
@@ -773,6 +808,10 @@ export default function App() {
                     </article>
                   ))
                 )}
+                {liveDraft && (
+                  <p className="live-draft" dir="auto">{liveDraft}</p>
+                )}
+                </div>
               </section>
               <button
                 className="btn primary"
@@ -827,7 +866,7 @@ export default function App() {
                     </p>
                   </div>
                   <time>
-                    {new Date(result.date).toLocaleDateString()} ·{" "}
+                    {[result.options?.matiere, result.options?.seance].filter(Boolean).join(" · ") || "Durée"} ·{" "}
                     {clock(result.duree)}
                   </time>
                 </div>
@@ -1053,7 +1092,12 @@ export default function App() {
                   </section>
                   <section className="card">
                     <h2>Catégories sonores</h2>
-                    <Categories events={result.events} />
+                    <Categories
+                      events={result.events.map((e) => ({
+                        ...e,
+                        categorie: soundNames[e.categorie] || e.categorie,
+                      }))}
+                    />
                     <p className="hint">
                       {result.classifier} · scores du modèle, non calibrés. Pas
                       d'inférence sur la cause d'un bruit.
@@ -1061,7 +1105,7 @@ export default function App() {
                   </section>
                 </div>
                 <section className="card">
-                  <h2>Timeline des interventions</h2>
+                  <h2>Chronologie des interventions</h2>
                   <div className="table-wrap">
                     <table>
                       <thead>
@@ -1101,7 +1145,7 @@ export default function App() {
                         <time>
                           {clock(e.debut)} – {clock(e.fin)}
                         </time>
-                        <strong>{e.categorie}</strong>
+                        <strong>{soundNames[e.categorie] || e.categorie}</strong>
                         <span>score {e.score.toFixed(3)}</span>
                       </div>
                     ))}
@@ -1148,7 +1192,7 @@ export default function App() {
                       })
                     }
                   >
-                    {new Date(h.date).toLocaleString()} · {clock(h.duree)}
+                    {h.nom} · {clock(h.duree)}
                   </button>
                   <button
                     className="link"
@@ -1168,14 +1212,24 @@ export default function App() {
             </section>
           </>
         )}
+        {page === "Comparison" && (
+          <Comparison
+            history={history}
+            busy={busy}
+            run={run}
+            onAnalyse={() => setPage("Audio Analysis")}
+          />
+        )}
         {page === "Reports" &&
           (result ? (
             <>
               <section className="card">
                 <h2>Emportez votre analyse</h2>
                 <p>
-                  Rapport de la séance du{" "}
-                  {new Date(result.date).toLocaleString()} ·{" "}
+                  {result.options?.matiere || result.options?.classe
+                    ? `Rapport : ${history.find((h) => h.id === result.id)?.nom || result.options.matiere || result.options.classe}`
+                    : `Rapport de la séance analysée le ${new Date(result.date).toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" })}`}
+                  {" · durée "}
                   {clock(result.duree)}
                 </p>
                 <SessionContextEditor
@@ -1185,6 +1239,7 @@ export default function App() {
                   onSave={(context) =>
                     run(async () => {
                       setResult(await api.updateContext(result.id, context));
+                      await refresh();
                       setNotice({ text: "Informations de la séance enregistrées : elles apparaissent dans les rapports." });
                     })
                   }
@@ -1318,7 +1373,7 @@ function AcousticPanels({ a }) {
   return (
     <div className="two-col">
       <section className="card">
-        <h2>Waveform</h2>
+        <h2>Forme d'onde</h2>
         <SignalChart
           data={a.waveform}
           x="t"

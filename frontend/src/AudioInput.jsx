@@ -1,11 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   dominantFrequency,
-  quietSplitIndex,
+  livePhrase,
   samplesToWav16k,
   toWav16k,
-  waveformBars,
 } from "./audio.js";
+import { drawWave } from "./wave.js";
+import WavePlayer from "./WavePlayer.jsx";
+
+const BARS = 200; // about 3.3 seconds on screen at 60 images per second
 
 // Capture thread: collects 128-sample render quanta into 4096-sample blocks.
 // Replaces the deprecated ScriptProcessorNode when AudioWorklet is available.
@@ -70,6 +73,7 @@ export default function AudioInput({
   compact = false,
   onLiveChunk,
   onRecordingStart,
+  liveSession,
 }) {
   const [enCours, setEnCours] = useState(false);
   const [secondes, setSecondes] = useState(0);
@@ -77,7 +81,6 @@ export default function AudioInput({
   const [niveauDbfs, setNiveauDbfs] = useState(-120);
   const [frequenceHz, setFrequenceHz] = useState(null);
   const [paroleDetectee, setParoleDetectee] = useState(false);
-  const [mesureDisponible, setMesureDisponible] = useState(false);
   const [erreur, setErreur] = useState("");
   const [occupe, setOccupe] = useState(false);
   const r = useRef({});
@@ -100,7 +103,7 @@ export default function AudioInput({
     const s = r.current;
     cancelAnimationFrame(s.raf);
     clearInterval(s.timer);
-    clearInterval(s.liveTimer);
+    s.arret = true;
     clearTimeout(s.limit);
     if (s.processor) {
       s.processor.onaudioprocess = null;
@@ -116,127 +119,86 @@ export default function AudioInput({
     setNiveauDbfs(-120);
     setFrequenceHz(null);
     setParoleDetectee(false);
-    setMesureDisponible(false);
     r.current.historique = null;
   }
 
-  // Live: a scrolling history of the microphone level, newest bar on the
-  // right. Scaled to the loudest recent bar (with a floor, so background
-  // noise stays small) so a quiet microphone still moves visibly.
-  function dessinerOnde(samples, active) {
-    const canvas = onde.current;
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    if (!rect.width || !rect.height) return;
+  // Live: one bar per screen image, newest on the right. Scaled to the
+  // loudest recent bar (with a floor, so background noise stays small).
+  function dessinerOnde(samples, sampleRate) {
     const s = r.current;
-    const count = 88;
-    if (!s.historique || s.historique.length !== count) {
-      s.historique = new Float32Array(count);
-      s.historiqueActif = new Uint8Array(count);
+    if (!s.historique) {
+      s.historique = new Float32Array(BARS);
       s.trame = 0;
     }
-    s.trame = (s.trame || 0) + 1;
-    let niveau = 0;
-    for (const v of samples) niveau += v * v;
-    niveau = Math.sqrt(niveau / Math.max(1, samples.length));
-    // One new bar every 2 frames: about 3 seconds of history on screen.
-    if (s.trame % 2 === 0) {
-      s.historique.copyWithin(0, 1);
-      s.historiqueActif.copyWithin(0, 1);
-      s.historique[count - 1] = niveau;
-      s.historiqueActif[count - 1] = active ? 1 : 0;
-    } else {
-      s.historique[count - 1] = Math.max(s.historique[count - 1], niveau);
-    }
-
-    const ratio = Math.min(window.devicePixelRatio || 1, 2);
-    const width = Math.round(rect.width);
-    const height = Math.round(rect.height);
-    if (canvas.width !== Math.round(width * ratio) || canvas.height !== Math.round(height * ratio)) {
-      canvas.width = Math.round(width * ratio);
-      canvas.height = Math.round(height * ratio);
-    }
-    const context = canvas.getContext("2d");
-    context.setTransform(ratio, 0, 0, ratio, 0, 0);
-    context.clearRect(0, 0, width, height);
-
-    const echelle = Math.max(0.006, ...s.historique);
-    const gap = 2;
-    const barWidth = Math.max(1.5, width / count - gap);
-    const center = height / 2;
-    const maxHeight = height * 0.44;
-    for (let index = 0; index < count; index++) {
-      const amplitude = Math.max(1, Math.min(1, s.historique[index] / echelle) * maxHeight);
-      context.fillStyle = s.historiqueActif[index] ? "#1E3A8A" : "#8FB0EE";
-      const x = index * (barWidth + gap);
-      context.fillRect(x, center - amplitude, barWidth, amplitude * 2);
-    }
+    // Only the newest 17 ms: each bar shows a new piece of sound.
+    const recent = samples.subarray(Math.max(0, samples.length - Math.round(sampleRate / 60)));
+    let pic = 0;
+    for (const v of recent) pic = Math.max(pic, Math.abs(v));
+    s.historique.copyWithin(0, 1);
+    s.historique[BARS - 1] = pic;
+    s.trame += 1;
+    // Two new bars per drawing: same speed on screen, half the work.
+    if (s.trame % 2) return;
+    drawWave(onde.current, s.historique, {
+      scale: Math.max(0.03, ...s.historique),
+      first: s.trame,
+    });
   }
 
-  // After stopping: the envelope of the whole recording, scaled to its
-  // loudest bar so a quiet microphone still shows a readable shape.
-  function dessinerEnregistrement(samples) {
-    const canvas = onde.current;
-    if (!canvas || !samples.length) return;
-    const rect = canvas.getBoundingClientRect();
-    if (!rect.width || !rect.height) return;
-    const ratio = Math.min(window.devicePixelRatio || 1, 2);
-    const width = Math.round(rect.width);
-    const height = Math.round(rect.height);
-    canvas.width = Math.round(width * ratio);
-    canvas.height = Math.round(height * ratio);
-    const context = canvas.getContext("2d");
-    context.setTransform(ratio, 0, 0, ratio, 0, 0);
-    context.clearRect(0, 0, width, height);
-
-    const bars = waveformBars(samples, 88);
-    const peak = Math.max(...bars, 1e-6);
-    const gap = 2;
-    const barWidth = Math.max(1.5, width / bars.length - gap);
-    const center = height / 2;
-    const maxHeight = height * 0.44;
-    const gradient = context.createLinearGradient(0, 0, width, 0);
-    gradient.addColorStop(0, "#1E3A8A");
-    gradient.addColorStop(1, "#3B6FD8");
-    context.fillStyle = gradient;
-    for (let index = 0; index < bars.length; index++) {
-      const amplitude = Math.max(1, (bars[index] / peak) * maxHeight);
-      const x = index * (barWidth + gap);
-      context.fillRect(x, center - amplitude, barWidth, amplitude * 2);
-    }
-  }
-
-  function envoyerSegmentDirect(force = false) {
-    const s = r.current;
-    if (!onLiveChunk || !s.ac || !s.chunks) return;
-    const debut = s.liveIndex || 0;
-    // Cut at the quietest moment of the last 1.5 s so words are not split.
-    const fin = force
-      ? s.chunks.length
-      : quietSplitIndex(s.chunks, debut, s.chunks.length, s.ac.sampleRate);
-    if (fin <= debut) return;
+  function extraire(s, debut, fin) {
     const morceaux = s.chunks.slice(debut, fin);
-    const taille = morceaux.reduce((total, chunk) => total + chunk.length, 0);
-    const duree = taille / s.ac.sampleRate;
-    if (duree < (force ? 0.8 : 3)) return;
-
-    const echantillons = new Float32Array(taille);
+    const samples = new Float32Array(morceaux.reduce((n, m) => n + m.length, 0));
     let position = 0;
     for (const morceau of morceaux) {
-      echantillons.set(morceau, position);
+      samples.set(morceau, position);
       position += morceau.length;
     }
-    const offset = s.liveOffset || 0;
-    s.liveIndex = fin;
-    s.liveOffset = offset + duree;
-    s.liveQueue = (s.liveQueue || Promise.resolve())
-      .then(async () => {
-        const wav = await samplesToWav16k(echantillons, s.ac.sampleRate);
-        await onLiveChunk(wav, { offset, duree });
-      })
-      .catch((e) =>
-        setErreur("Transcription directe indisponible : " + e.message),
-      );
+    return samples;
+  }
+
+  // One request at a time. While a phrase is being spoken its text is sent
+  // again as a draft; after a short pause it is sent once more as final.
+  async function suivreDirect(s) {
+    const rate = s.ac.sampleRate;
+    let debut = 0;
+    let offset = 0;
+    let dernierBrouillon = 0;
+    while (true) {
+      const arret = s.arret;
+      const fin = s.chunks.length;
+      const phrase = livePhrase(s.chunks, debut, fin, rate);
+      try {
+        if (phrase.cut !== null || arret) {
+          const coupe = phrase.cut ?? fin;
+          const samples = extraire(s, debut, coupe);
+          const duree = samples.length / rate;
+          const position = offset;
+          const retard = s.chunks.slice(coupe).reduce((n, m) => n + m.length, 0) / rate;
+          debut = coupe;
+          offset += duree;
+          dernierBrouillon = 0;
+          if (phrase.spoken && duree >= 0.6) {
+            await onLiveChunk(await samplesToWav16k(samples, rate), {
+              offset: position,
+              provisoire: false,
+              // Behind the speaker (slow or busy PC): use the fast model to catch up.
+              rapide: retard > 2.5,
+            });
+          }
+          if (arret && debut >= s.chunks.length) return;
+          continue;
+        }
+        if (phrase.spoken && phrase.seconds >= 0.8 && phrase.seconds - dernierBrouillon >= 0.4) {
+          dernierBrouillon = phrase.seconds;
+          await onLiveChunk(await samplesToWav16k(extraire(s, debut, fin), rate), { offset, provisoire: true });
+          continue;
+        }
+      } catch (e) {
+        setErreur("Transcription directe indisponible : " + e.message);
+        if (arret && debut >= s.chunks.length) return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
   }
 
   async function demarrer() {
@@ -330,11 +292,13 @@ export default function AudioInput({
           setFrequenceHz(null);
         }
 
-        dessinerOnde(buf, detection.active);
+        dessinerOnde(buf, ac.sampleRate);
 
-        setNiveau(Math.min(rms * 8, 1));
-        setNiveauDbfs(Math.max(-120, dbfs));
-        setMesureDisponible(true);
+        // The figures change about 10 times per second, enough to read them.
+        if (r.current.trame % 6 === 0) {
+          setNiveau(Math.min(rms * 8, 1));
+          setNiveauDbfs(Math.max(-120, dbfs));
+        }
         r.current.raf = requestAnimationFrame(tick);
       };
       reinitialiserDetection();
@@ -347,15 +311,15 @@ export default function AudioInput({
         ac,
         processor,
         chunks,
-        liveIndex: 0,
-        liveOffset: 0,
-        liveQueue: Promise.resolve(),
+        arret: false,
         timer: setInterval(() => setSecondes((s) => s + 1), 1000),
-        liveTimer: onLiveChunk
-          ? setInterval(() => envoyerSegmentDirect(false), 5000)
-          : null,
         limit: setTimeout(arreter, 299000),
       };
+      if (onLiveChunk) {
+        const direct = suivreDirect(r.current);
+        // Lets the final analysis wait for the last live phrase.
+        if (liveSession) liveSession.current = direct;
+      }
       setEnCours(true);
       onChange(null);
     } catch (e) {
@@ -370,7 +334,6 @@ export default function AudioInput({
 
   function arreter() {
     setEnCours(false);
-    envoyerSegmentDirect(true);
     const { ac, chunks = [] } = r.current;
     if (!ac) return;
     const sampleRate = ac.sampleRate;
@@ -382,7 +345,6 @@ export default function AudioInput({
       offset += chunk.length;
     }
     arreterTout();
-    dessinerEnregistrement(samples);
     setOccupe(true);
     samplesToWav16k(samples, sampleRate)
       .then(onChange)
@@ -444,36 +406,32 @@ export default function AudioInput({
           onChange={choisir}
         />
       </div>
-      {(enCours || mesureDisponible) && (
+      {enCours && (
         <div className="live-voice">
-          <div className={`live-waveform ${enCours && paroleDetectee ? "speaking" : "listening"}`}>
+          <div className={`live-waveform ${paroleDetectee ? "speaking" : "listening"}`}>
             <canvas
               ref={onde}
               role="img"
-              aria-label={enCours ? "Onde audio du microphone en temps réel" : "Dernière onde capturée au microphone"}
+              aria-label="Onde audio du microphone en temps réel"
             />
             <span>
-              {enCours
-                ? paroleDetectee ? "Onde vocale en direct" : "En attente de voix…"
-                : "Dernière onde capturée"}
+              {paroleDetectee ? "Onde vocale en direct" : "En attente de voix…"}
             </span>
           </div>
           <div
-            className={`live-voice-status ${enCours && paroleDetectee ? "speaking" : "listening"}`}
+            className={`live-voice-status ${paroleDetectee ? "speaking" : "listening"}`}
             role="status"
             aria-live="polite"
           >
             <span className="live-voice-dot" aria-hidden="true" />
             <span className="live-voice-copy">
               <strong>
-                {enCours ? paroleDetectee ? "Voix détectée" : "En écoute…" : "Mesure conservée"}
+                {paroleDetectee ? "Voix détectée" : "En écoute…"}
               </strong>
               <small>
-                {enCours
-                  ? paroleDetectee
-                    ? "Activité vocale probable en temps réel"
-                    : "Parlez près du microphone"
-                  : "Dernière mesure du microphone"}
+                {paroleDetectee
+                  ? "Activité vocale probable en temps réel"
+                  : "Parlez près du microphone"}
               </small>
             </span>
             <span className="live-voice-metrics">
@@ -503,7 +461,7 @@ export default function AudioInput({
       {erreur && <div className="alert err">{erreur}</div>}
       {url && !enCours && (
         <div className="preview">
-          <audio controls src={url} />
+          <WavePlayer blob={value} url={url} />
           <button type="button" className="link" onClick={() => onChange(null)}>
             Effacer
           </button>

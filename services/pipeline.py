@@ -88,7 +88,7 @@ def analyse(wav, store, options):
     incomplete = [p["nom"] for p in store.list() if not p["pret"]]
     if incomplete:
         warnings.append("Profils non utilisés (enregistrement incomplet ou ancien modèle vocal) : "
-                        + ", ".join(incomplete) + ". Complétez-les dans Voice Profiles.")
+                        + ", ".join(incomplete) + ". Complétez-les dans Profils vocaux.")
     rows = []
     for a, b in regions:
         for start, end in speaker_windows(a, b, options.fenetre):

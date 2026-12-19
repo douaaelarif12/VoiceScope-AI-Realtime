@@ -16,6 +16,17 @@ const upload = (url, fields) => {
   });
   return fetch(url, { method: "POST", body }).then(lire);
 };
+const choix = (ids) => ids.map((id) => `ids=${encodeURIComponent(id)}`).join("&");
+const enregistrer = async (adresse, nom) => {
+  const r = await fetch(adresse);
+  if (!r.ok) return lire(r);
+  const url = URL.createObjectURL(await r.blob()),
+    a = document.createElement("a");
+  a.href = url;
+  a.download = nom;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
 export const api = {
   etat: (verifier = false) =>
     fetch(verifier ? "/api/etat?verifier=true" : "/api/etat").then(lire),
@@ -28,12 +39,13 @@ export const api = {
     }).then(lire),
   importer: (fichier) => upload("/api/voix/import", { fichier }),
   analyser: (audio, options) => upload("/api/analyse", { audio, ...options }),
-  transcrireDirect: (audio, options, offset) =>
+  transcrireDirect: (audio, options, offset, { provisoire = false, rapide = false } = {}) =>
     upload("/api/transcription-live", {
       audio,
-      // Keep live CPU latency bounded; the final analysis still uses the
-      // higher-quality model selected in Settings.
-      modele: "tiny",
+      // Drafts must be fast; finished phrases use a better model. The final
+      // analysis still uses the model selected in Settings.
+      modele: provisoire || rapide ? "tiny" : "base",
+      provisoire: String(provisoire),
       langue: options.langue,
       offset,
       seuil: options.seuil,
@@ -51,14 +63,9 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(context),
     }).then(lire),
-  download: async (id, format) => {
-    const r = await fetch(`/api/sessions/${id}/export/${format}`);
-    if (!r.ok) return lire(r);
-    const url = URL.createObjectURL(await r.blob()),
-      a = document.createElement("a");
-    a.href = url;
-    a.download = `voicescope-${id}.${format}`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  },
+  download: (id, format) =>
+    enregistrer(`/api/sessions/${id}/export/${format}`, `voicescope-${id}.${format}`),
+  comparer: (ids) => fetch(`/api/comparaison?${choix(ids)}`).then(lire),
+  telechargerComparaison: (ids) =>
+    enregistrer(`/api/comparaison/pdf?${choix(ids)}`, "voicescope-comparaison.pdf"),
 };

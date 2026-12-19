@@ -16,7 +16,9 @@ log = logging.getLogger("voicescope.transcription")
 # higher temperatures are allowed. A single 0.0 accepted outputs such as
 # "de l'esprit de l'esprit de l'esprit ...". Start greedy, then fall back.
 TEMPERATURES = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
-LIVE_TEMPERATURES = (0.0, 0.4, 0.8)
+# Live text must arrive quickly: one greedy pass, with a bounded length so an
+# unfinished word cannot start a long loop (12 s measured for one phrase).
+LIVE_TEMPERATURES = (0.0,)
 # Whisper small fine-tuned on Moroccan Darija (DVoice), converted to
 # CTranslate2 int8 by scripts/download_darija_model.py. Measured on 60 DVOICE
 # test clips: WER 39.4 % vs 97.5 % for stock Whisper small (see VALIDATION.md).
@@ -157,6 +159,7 @@ def _transcribe(wav, size, requested, initial_prompt, regions, live, multilingua
                 best_of=1 if live else 5,
                 temperature=LIVE_TEMPERATURES if live else TEMPERATURES,
                 no_repeat_ngram_size=0 if live else 4,
+                max_new_tokens=min(200, 30 + int(15 * len(wav) / 16000)) if live else None,
                 condition_on_previous_text=False,
                 no_speech_threshold=0.6,
                 compression_ratio_threshold=2.4,
