@@ -14,8 +14,6 @@ Plateforme locale d’analyse d’enregistrements de classe, construite à parti
 | **Choix de la langue** | **Choix du modèle de transcription** |
 | ![Liste des langues](docs/demo/parametres-langues.png) | ![Liste des modèles Whisper](docs/demo/parametres-modele.png) |
 
-![Tous les paramètres d’analyse](docs/demo/parametres.png)
-
 ## Installation Windows
 
 Utiliser **Python 3.12 64 bits** (3.11 possible, non vérifié ici) et Node.js **22.12+**. Python 3.14 n’est pas la cible de cette configuration ML. PowerShell, depuis `VoiceScope-main` :
